@@ -150,6 +150,7 @@ class _Onbellek:
 
 
 _hazir_onbellek = _Onbellek(COZUM_ONBELLEK_SN)
+_ts_onbellek = _Onbellek(6 * 3600, 32)   # HLS medya listesi -> TS parça listesi (boyutlarıyla)
 _probe_onbellek = _Onbellek(PROBE_ONBELLEK_SN)
 BASLIKLAR = {"User-Agent": VARSAYILAN_UA}
 _BILINEN_MEDYA = {"mp4", "ts", "mkv", "avi", "flv", "hls", "dash"}
@@ -376,19 +377,35 @@ def hazir_kaynak(adres, zorla="", *, yenile=False):
     # NSPlayer'da denenmiş çok kanallı AAC doğrudan dosya yolunda korunur.
     dogrudan = (not sayfa and tur in TV_KAPSAYICILARI and zorla != "akis"
                 and plan["video_kopya"] and (ses is None or ses.get("codec_name") == "aac"))
-    vod_adresi = None
-    if hls and not zorla and guvenlik.AYAR["hls_vod_sarma"] and hls[1]:
+    vod_adresi = ts_birlesik = None
+    if hls and not zorla and hls[1]:
         hedef = hls[0]
         vod_plan = plan if hedef == girdiler[0][0] else plan_cikar([(hedef, girdiler[0][1])], "hls", yenile=yenile)
         if vod_plan["video_kopya"] and vod_plan["ses_kopya"]:
-            vod_adresi = hedef
+            # TV .m3u8 kullanmıyorsa (Next/NSPlayer) aynı liste tek TS dosyası olarak sunulur
+            ts_birlesik = hedef
+            if guvenlik.AYAR["hls_vod_sarma"]:
+                vod_adresi = hedef
     if not dogrudan and not shutil.which("ffmpeg"):
         raise KaynakHatasi("ffmpeg bulunamadı (FFmpeg kurulu mu?)")
     sonuc = {"plan": plan, "girdiler": girdiler, "tur": tur_adi, "tur_kodu": tur,
-             "zaman_turu": zaman_turu, "vod_adresi": vod_adresi, "dogrudan": dogrudan,
+             "zaman_turu": zaman_turu, "vod_adresi": vod_adresi, "ts_birlesik": ts_birlesik,
+             "dogrudan": dogrudan,
              "mod": "sayfa" if sayfa else "dogrudan" if dogrudan else "akis"}
     _hazir_onbellek.koy(anahtar, sonuc)
     return sonuc
+
+
+def ts_parcalari_al(hazir, *, yenile=False):
+    """Hazır kaynağın TS parça listesi (önbellekli). Uygun değilse None."""
+    hedef = hazir.get("ts_birlesik")
+    if not hedef:
+        return None
+    if not yenile and (onbellekte := _ts_onbellek.al(hedef)) is not None:
+        return onbellekte or None
+    parcalar = medya_ag.ts_parcalari(hedef, hazir["girdiler"][0][1])
+    _ts_onbellek.koy(hedef, parcalar or [])
+    return parcalar
 
 
 def hazir_onbellekten(adres, zorla=""):
@@ -403,12 +420,22 @@ def kaynak_incele(adres, zorla="", *, yenile=False):
         plan = hazir["plan"]
         v, a = plan["video"][1], plan["ses"][1] if plan["ses"] else None
         dogrudan = hazir["dogrudan"]
+        ts_parca = None
+        if not dogrudan and hazir.get("ts_birlesik"):
+            try:
+                ts_parca = ts_parcalari_al(hazir, yenile=yenile)
+            except BEKLENEN_HATALAR:
+                ts_parca = None
         if dogrudan:
             islem = "Doğrudan dosya aktarımı. Kaynak ve TV desteklerse ileri/geri sarma kullanılabilir."
         else:
             video = "video kopyalanır" if plan["video_kopya"] else "video H.264'e dönüştürülür"
             ses = "ses yok" if a is None else "ses kopyalanır" if plan["ses_kopya"] else "ses AAC stereo'ya dönüştürülür"
             islem = f"FFmpeg ile MPEG-TS. {video.capitalize()}, {ses}. MPEG-TS akışında sarma yok."
+        if ts_parca:
+            boyut = sum(p[2] for p in ts_parca) / 1024 / 1024
+            islem = (f"{len(ts_parca)} HLS parçası tek MPEG-TS dosyası olarak birleştirilir ({boyut:.0f} MB, "
+                     "dönüşüm yok). Filmler bölümünde ileri/geri sarma kullanılabilir.")
         notlar = ["Sonuç sunucu analizine dayanır. TV'deki oynatma ve sarma cihaz desteğine bağlıdır."]
         if hazir["vod_adresi"]:
             notlar.append("Filmler bölümünde istemci HLS VOD desteklerse segmentlerle ileri/geri sarma kullanılabilir.")
@@ -418,7 +445,8 @@ def kaynak_incele(adres, zorla="", *, yenile=False):
             notlar.append(f"Ses {a['channels']} kanal. TV sesi vermezse Akış türünü seçip stereoya dönüştürebilirsiniz.")
         if (v.get("height") or 0) > maks_yukseklik():
             notlar.append(f"Video {maks_yukseklik()}p sınırına göre küçültülür.")
-        rapor.update({"durum": "tamam", "onerilen_mod": hazir["mod"], "vod": bool(hazir["vod_adresi"]),
+        rapor.update({"durum": "tamam", "onerilen_mod": hazir["mod"], "vod": bool(hazir["vod_adresi"] or ts_parca),
+                      "ts_birlesik": bool(ts_parca),
                       "tur": hazir["tur"], "tur_kodu": hazir["tur_kodu"],
                       "video": _video_metni(v), "ses": _ses_metni(a), "sure_sn": plan["sure_sn"],
                       "cozunurluk": f"{v.get('width')}x{v.get('height')}", "islem": islem, "notlar": notlar,

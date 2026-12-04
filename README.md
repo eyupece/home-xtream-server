@@ -99,7 +99,18 @@ Yalnız tarayıcıdaki `MediaSource` oturumunda bulunan, açık bir medya adresi
 
 Sunucu oynatma listesini kendi segment adresleriyle sunar. İstemci ileri veya geri sararken gereken segmenti doğrudan ister. `EXT-X-BYTERANGE` için aynı medya nesnesi aynı yerel adresi korur ve HTTP Range kaynağa iletilir. İstemci ilk segmentten başlayabilir. Segmentler diske yazılmaz. Diskte sarmalı tek video dosyası hazırlamak tam bir dosya ve indeks üreteceği için başlangıcı geciktirir ve ek alan ister. [HLS standardı](https://www.rfc-editor.org/rfc/rfc8216.html) · [HTTP Range](https://www.rfc-editor.org/rfc/rfc9110.html#name-range-requests)
 
-Canlı HLS ve dönüşüm gereken kaynaklar MPEG-TS kullanır. Xtream'in Canlı bölümündeki MPEG-TS yolu kullanılmaya devam eder. Next Star ve NSPlayer/9.0'ın fiziksel cihazda HLS VOD sarma desteği ayrıca doğrulanmalıdır. Bu cihazda eski MPEG-TS davranışını kullanmak için ayarı kapalı bırakabilirsiniz.
+Canlı HLS ve dönüşüm gereken kaynaklar MPEG-TS kullanır. Xtream'in Canlı bölümündeki MPEG-TS yolu kullanılmaya devam eder.
+
+**Next Star / NSPlayer/9.0'da sonuç:** Liste `.m3u8` bildirse de TV'deki Xtream uygulaması filmi `.ts` olarak istiyor; `.m3u8` yolu bu cihazda kullanılmıyor. Bu TV için aşağıdaki birleştirme yolu geçerlidir.
+
+### Sonlu HLS: tek TS dosyası olarak birleştirme (ayar gerektirmez)
+TV `/movie/...ts` istediğinde, kaynak sonlu bir HLS ise (`#EXT-X-ENDLIST`), parçaları MPEG-TS ise ve
+H.264/AAC kopyalanabiliyorsa, parçalar uç uca eklenip **boyutu belli tek bir TS dosyası** olarak sunulur:
+
+- Parça boyutları ilk seferde öğrenilir (`EXT-X-BYTERANGE` varsa listeden, yoksa paralel HEAD istekleriyle) ve 6 saat önbellekte tutulur. Panel testi bunu önceden yapar.
+- TV'nin `Range` isteği (bayt konumu) ilgili parçaya ve parça içi konuma çevrilir: **ileri/geri sarma çalışır**. FFmpeg ve yeniden kodlama yoktur.
+- Sarma bayt konumuna göre olduğu için hedef zaman yaklaşıktır.
+- Uygun olmayan listeler (fMP4 parçalar / `#EXT-X-MAP`, `#EXT-X-DISCONTINUITY`, şifreli, canlı) FFmpeg MPEG-TS akışını kullanır; Canlı bölümü her zaman FFmpeg akışıdır.
 
 ## Güvenlik ve kaynak sınırları
 

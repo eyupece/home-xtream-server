@@ -14,6 +14,7 @@ panel.py (link paneli), guvenlik.py (ayarlar, yerel ağ, SSRF, maskeleme, CSRF)
 import hashlib
 import http.client
 import json
+import bisect
 import re
 import secrets
 import signal
@@ -146,7 +147,7 @@ def linkleri_ekle(kategoriler, filmler):
         filmler[kararli_id(anahtar, 9_000_000)] = {
             "url": adres, "ad": ad or adres, "uzanti": uzanti, "mod": mod, "zorla": zorla,
             "kat_id": kat_id, "eklenme": degistirme_zamani,
-            "sure_sn": analiz["plan"]["sure_sn"] if analiz and vod else None,
+            "sure_sn": analiz["plan"]["sure_sn"] if analiz and (vod or analiz.get("ts_birlesik")) else None,
         }
 
 
@@ -396,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         if "url" in f:
             vod = yol.startswith("/movie/") and yol.lower().endswith(".m3u8")
-            return self.link_aktar(f, vod)
+            return self.link_aktar(f, vod, film=yol.startswith("/movie/"))
 
         boyut = f["boyut"]
         aralik = self.headers.get("Range") if self.command == "GET" else None
@@ -506,13 +507,16 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, http.client.HTTPException):
                     self.close_connection = True
 
-    def link_aktar(self, f, vod=False):
+    def link_aktar(self, f, vod=False, film=False):
         zorla = f.get("zorla", "")
         try:
             if self.command == "HEAD":
                 ozet = kaynak.hazir_onbellekten(f["url"], zorla)
                 if vod and AYAR["hls_vod_sarma"] and (ozet is None or ozet["vod_adresi"]):
                     return self._medya_basliklari(200, medya_ag.MIME_HLS)
+                if film and ozet and not vod and (parcalar := kaynak._ts_onbellek.al(ozet.get("ts_birlesik") or "")):
+                    return self._medya_basliklari(200, "video/mp2t", [
+                        ("Content-Length", str(sum(p[2] for p in parcalar))), ("Accept-Ranges", "bytes")])
                 dogrudan = ozet["dogrudan"] if ozet else f["mod"] == "dogrudan"
                 if dogrudan:
                     tur = ozet["tur_kodu"] if ozet else f["uzanti"]
@@ -520,6 +524,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._medya_basliklari(200, "video/mp2t")
             hazir = kaynak.hazir_kaynak(f["url"], zorla)
             if vod and hazir["vod_adresi"] and self._hls_vod(hazir):
+                return
+            # Filmler: sonlu HLS'i boyutu belli tek TS dosyası olarak sun (TV'de Range ile sarma)
+            if film and not vod and hazir.get("ts_birlesik") and self._ts_birlesik(f, hazir):
                 return
             if hazir["dogrudan"]:
                 return self._uzak_medya(f["url"], kaynak.BASLIKLAR, MIME["." + hazir["tur_kodu"]])
@@ -529,6 +536,67 @@ class Handler(BaseHTTPRequestHandler):
         except kaynak.BEKLENEN_HATALAR as e:
             kayit_yaz(f"    !!! kaynak: {kaynak.anlasilir_hata(e)}\n")
             return self.send_error(403 if isinstance(e, guvenlik.GuvenlikHatasi) else 502, "Kaynak hazirlanamadi")
+
+    def _ts_birlesik(self, f, hazir):
+        """HLS parçalarını uç uca ekleyip tek bir MPEG-TS dosyası gibi sunar.
+        TV'nin Range isteği (bayt konumu) ilgili parçaya ve parça içi konuma çevrilir.
+        Liste uygun değilse False döner; çağıran FFmpeg akışına geçer."""
+        try:
+            parcalar = kaynak.ts_parcalari_al(hazir)
+        except kaynak.BEKLENEN_HATALAR as e:
+            kayit_yaz(f"    ... ts birlestirme kullanilamadi: {kaynak.anlasilir_hata(e)}\n")
+            return False
+        if not parcalar:
+            return False
+        baslangiclar, toplam = [], 0
+        for _, _, uzunluk in parcalar:
+            baslangiclar.append(toplam)
+            toplam += uzunluk
+        durum, bas, son = _bayt_araligi(self.headers.get("Range"), toplam)
+        if durum == 416:
+            self._medya_basliklari(416, "video/mp2t", [("Content-Range", f"bytes */{toplam}"),
+                                                       ("Content-Length", "0")])
+            return True
+        basliklar = [("Content-Length", str(son - bas + 1)), ("Accept-Ranges", "bytes")]
+        if durum == 206:
+            basliklar.append(("Content-Range", f"bytes {bas}-{son}/{toplam}"))
+        i = bisect.bisect_right(baslangiclar, bas) - 1
+        kayit_yaz(f"    ... ts birlestirme: {len(parcalar)} parca, {toplam / 1048576:.0f} MB, "
+                  f"bayt {bas} -> parca {i + 1}\n")
+        self._medya_basliklari(durum, "video/mp2t", basliklar)
+        try:
+            self._ts_parcalari_gonder(parcalar, baslangiclar, i, bas, son, hazir["girdiler"][0][1])
+        except _BAGLANTI_KESILDI:
+            self.close_connection = True
+        except kaynak.BEKLENEN_HATALAR as e:
+            # Başlıklar gönderildi: hata yanıtı verilemez, bağlantıyı kesmek tek doğru yol
+            kayit_yaz(f"    !!! ts birlestirme: {kaynak.anlasilir_hata(e)}\n")
+            self.close_connection = True
+        return True
+
+    def _ts_parcalari_gonder(self, parcalar, baslangiclar, i, bas, son, istek_basliklari):
+        konum = bas
+        while konum <= son and i < len(parcalar):
+            adres, ofset, uzunluk = parcalar[i]
+            parca_bas = konum - baslangiclar[i]
+            parca_son = min(son - baslangiclar[i], uzunluk - 1)
+            istenen = parca_son - parca_bas + 1
+            with guvenlik.guvenli_ac(adres, {**istek_basliklari,
+                                             "Range": f"bytes={ofset + parca_bas}-{ofset + parca_son}"}) as cevap:
+                if cevap.status != 206:  # kaynak Range'i yok saydı: baştan okuyup atla
+                    atla = ofset + parca_bas
+                    while atla > 0 and (veri := cevap.read(min(atla, 1 << 20))):
+                        atla -= len(veri)
+                kalan = istenen
+                while kalan > 0 and (veri := cevap.read(min(kalan, 64 * 1024))):
+                    self.wfile.write(veri)
+                    kalan -= len(veri)
+            if kalan > 0:  # parça beklenenden kısa: bildirilen uzunluk tutmaz, bağlantıyı kes
+                kayit_yaz(f"    !!! ts birlestirme: parca {i + 1} beklenenden kisa\n")
+                self.close_connection = True
+                return
+            konum += istenen
+            i += 1
 
     def _hls_vod(self, hazir):
         basliklar = hazir["girdiler"][0][1]
