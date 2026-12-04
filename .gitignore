@@ -5,3 +5,7 @@ __pycache__/
 
 # Kişisel link listesi (örnek: linkler.ornek.txt)
 linkler.txt
+
+# Kişisel ayarlar (örnek: ayarlar.ornek.json)
+ayarlar.json
+*.tmp

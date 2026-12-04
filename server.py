@@ -5,34 +5,37 @@ Bilgisayardaki film klasörünü, televizyondaki Xtream uygulamasına
 "Filmler (VOD)" olarak sunar. Sadece Python standart kütüphanesi kullanır.
 
 Çalıştırma:  python server.py
-Ayarlar:     aşağıdaki KULLANICI / SIFRE / PORT / FILM_KLASORU
+Ayarlar:     ayarlar.json (ilk çalıştırmada oluşturulur; bkz. guvenlik.py)
+
+Modüller: server.py (HTTP + Xtream API + dosya/proxy), kaynak.py (kaynak tespiti ve ffmpeg),
+panel.py (link paneli), guvenlik.py (ayarlar, yerel ağ, SSRF, maskeleme, CSRF)
 """
 
 import hashlib
 import json
-import mimetypes
-import os
+import signal
 import socket
-import ssl
 import sys
 import time
-import urllib.request
+import urllib.error
 
+import guvenlik
 import kaynak
 import panel
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-# ---------------- AYARLAR ----------------
-KULLANICI = "eyup"
-SIFRE = "1234"
-PORT = 80          # 80 = adreste port yazmaya gerek yok. Doluysa 8000 denenir.
-YEDEK_PORT = 8000
-# Varsayılan: bu dosyanın bir üst klasöründeki "Filmler" klasörü
-FILM_KLASORU = Path(__file__).resolve().parent.parent / "Filmler"
-# -----------------------------------------
+# ---------------- AYARLAR (ayarlar.json) ----------------
+AYAR = guvenlik.AYAR
+KULLANICI = AYAR["kullanici"]
+SIFRE = AYAR["sifre"]
+PORT = int(AYAR["port"])          # 80 = adreste port yazmaya gerek yok. Doluysa yedek port denenir.
+YEDEK_PORT = int(AYAR["yedek_port"])
+FILM_KLASORU = (Path(AYAR["film_klasoru"]) if AYAR["film_klasoru"]
+                else Path(__file__).resolve().parent.parent / "Filmler")
+# ---------------------------------------------------------
 
 VIDEO_UZANTILARI = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".webm", ".wmv", ".flv", ".mpg", ".mpeg"}
 MIME = {
@@ -49,21 +52,18 @@ KAYIT_DOSYASI = Path(__file__).resolve().parent / "istekler.log"
 LINK_DOSYASI = Path(__file__).resolve().parent / "linkler.txt"
 LINK_KATEGORI = "Linkler"
 
-# https doğrulaması: varsa güncel 'certifi' listesini kullan (Windows deposundaki
-# süresi dolmuş kök sertifikalar yüzünden çıkan hataları önler).
-try:
-    import certifi
-    SSL_BAGLAMI = ssl.create_default_context(cafile=certifi.where())
-    SSL_KAYNAGI = "certifi"
-except ImportError:
-    SSL_BAGLAMI = ssl.create_default_context()
-    SSL_KAYNAGI = "Windows deposu (certifi kurulu degil)"
+SSL_KAYNAGI = guvenlik.SSL_KAYNAGI
+BAGLANTI_DENEME = 3
+BAGLANTI_ZAMAN_ASIMI = 12
+YONLENDIRME_SURESI = 600
+_yonlendirmeler = {}  # özgün adres -> (zaman, son adres)
 
 
 def kayit_yaz(metin):
+    """Log dosyasına yazar; şifre ve token'lar maskelenir."""
     try:
         with open(KAYIT_DOSYASI, "a", encoding="utf-8") as f:
-            f.write(metin)
+            f.write(guvenlik.maskele(metin))
     except OSError:
         pass
 
@@ -154,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         satir = "[%s] %s - %s\n" % (
             datetime.now().strftime("%H:%M:%S"), self.client_address[0], fmt % args)
-        sys.stdout.write(satir)
+        sys.stdout.write(guvenlik.maskele(satir))
         kayit_yaz(satir)
 
     def istek_kaydet(self, govde=""):
@@ -195,12 +195,22 @@ class Handler(BaseHTTPRequestHandler):
         return k == KULLANICI and s == SIFRE
 
     # ---------- yönlendirme ----------
+    def _istemci_reddet(self):
+        """Yalnızca yerel ağdan gelen bağlantılara hizmet ver."""
+        if guvenlik.istemci_izinli(self.client_address[0]):
+            return False
+        kayit_yaz(f"    !!! yerel ag disindan istek reddedildi: {self.client_address[0]}\n")
+        self.send_error(403, "Yalnizca yerel ag")
+        return True
+
     def do_HEAD(self):
         self.do_GET()
 
     def do_POST(self):
+        if self._istemci_reddet():
+            return
         # Bazı uygulamalar giriş bilgilerini POST ile gönderir
-        uzunluk = int(self.headers.get("Content-Length") or 0)
+        uzunluk = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
         govde = self.rfile.read(uzunluk).decode("utf-8", "ignore") if uzunluk else ""
         self._post_parametreleri = parse_qs(govde)
         self.istek_kaydet(govde)
@@ -209,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not getattr(self, "_kaydedildi", False):
+            if self._istemci_reddet():
+                return
             self.istek_kaydet()
         url = urlparse(self.path)
         q = parse_qs(url.query)
@@ -401,132 +413,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass  # Televizyon akışı kesti (geri sarma, kapatma vb.) - normal
 
-
-def _test_akis(self):
-    """PoC: TS dosyasını Content-Length/Range olmadan gönderir (FFmpeg canlı çıktısını taklit eder)."""
-    dosya_yolu = FILM_KLASORU / "TS Uyumluluk Testi.ts"
-    if not dosya_yolu.exists():
-        return self.send_error(404)
-    self.send_response(200)
-    self.send_header("Content-Type", "video/mp2t")
-    self.send_header("Connection", "close")
-    self.end_headers()
-    self.close_connection = True
-    if self.command == "HEAD":
-        return
-    try:
-        with open(dosya_yolu, "rb") as d:
-            while True:
-                veri = d.read(188 * 1024)
-                if not veri:
-                    break
-                self.wfile.write(veri)
-                time.sleep(0.05)  # yayını kabaca gerçek zamana yaklaştır
-    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-        pass
-
-
-Handler.test_akis = _test_akis
-
-
-BAGLANTI_DENEME = 3
-BAGLANTI_ZAMAN_ASIMI = 12
-YONLENDIRME_SURESI = 600
-_yonlendirmeler = {}  # özgün adres -> (zaman, son adres)
-
-
-def _kaynak_ac(adres, basliklar):
-    """Kaynağa bağlanır. Bağlantı hatalarında yeniden dener; HTTP hatalarını hemen iletir."""
-    son_hata = None
-    for deneme in range(1, BAGLANTI_DENEME + 1):
-        try:
-            istek = urllib.request.Request(adres, headers=basliklar)
-            return urllib.request.urlopen(istek, timeout=BAGLANTI_ZAMAN_ASIMI, context=SSL_BAGLAMI)
-        except urllib.error.HTTPError:
-            raise
-        except Exception as e:  # zaman aşımı, bağlantı reddi, DNS...
-            son_hata = e
-            kayit_yaz(f"    ... baglanti denemesi {deneme}/{BAGLANTI_DENEME} basarisiz: {e!r}"[:300] + "\n")
-            time.sleep(0.5)
-    raise son_hata
-
-
-def _link_aktar(self, f):
-    """İnternetteki videoyu çekip televizyona düz HTTP olarak iletir (Range destekli)."""
-    if f.get("mod", "dogrudan") != "dogrudan":
-        return self.akis_aktar(f)
-    basliklar = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-        **({"Range": self.headers["Range"]} if self.headers.get("Range") else {}),
-    }
-    # Daha önce yönlendirilen son adresi kullan (her sarmada çift bağlantı açılmasın)
-    hedef = f["url"]
-    onceki = _yonlendirmeler.get(f["url"])
-    if onceki and time.time() - onceki[0] < YONLENDIRME_SURESI:
-        hedef = onceki[1]
-    try:
-        try:
-            cevap = _kaynak_ac(hedef, basliklar)
-        except urllib.error.HTTPError:
-            if hedef == f["url"]:
-                raise
-            _yonlendirmeler.pop(f["url"], None)  # önbellekteki adres eskimiş: özgün adresle dene
-            cevap = _kaynak_ac(f["url"], basliklar)
-        if cevap.geturl() != f["url"]:
-            _yonlendirmeler[f["url"]] = (time.time(), cevap.geturl())
-    except urllib.error.HTTPError as e:
-        kayit_yaz(f"    !!! link hatasi {e.code}: {f['url']}\n")
-        return self.send_error(502, f"Kaynak {e.code} dondu")
-    except Exception as e:  # ağ hatası, zaman aşımı vb.
-        kayit_yaz(f"    !!! link hatasi: {e!r}\n")
-        if "CERTIFICATE_VERIFY_FAILED" in repr(e) and SSL_KAYNAGI != "certifi":
-            print("  [!] https sertifika hatasi. Cozum: 'py -m pip install certifi' "
-                  "calistirip sunucuyu yeniden baslatin.")
-        return self.send_error(502, "Kaynaga ulasilamadi")
-    with cevap:
-        self.send_response(cevap.status)
-        tur = cevap.headers.get("Content-Type") or MIME.get("." + f["uzanti"], "video/mp4")
-        self.send_header("Content-Type", tur)
-        for baslik in ("Content-Length", "Content-Range", "Accept-Ranges"):
-            if cevap.headers.get(baslik):
-                self.send_header(baslik, cevap.headers[baslik])
-        if not cevap.headers.get("Content-Length"):
-            self.send_header("Connection", "close")
-            self.close_connection = True
-        self.end_headers()
-        if self.command == "HEAD":
-            return
-        try:
-            while True:
-                veri = cevap.read(PARCA)
-                if not veri:
-                    break
-                self.wfile.write(veri)
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-            pass
-
-
-Handler.link_aktar = _link_aktar
-
-
-def _akis_aktar(self, f):
-    """HLS / DASH / web sayfası: ffmpeg ile MPEG-TS'e paketleyip canlı akıtır.
-    Uzunluk bilinmez, Range desteklenmez (TV'de doğrulandı: 200 + uzunluksuz TS oynuyor)."""
-    baslangic = time.time()
-    try:
-        girdiler = kaynak.girdileri_hazirla(f)
-        surec, ozet = kaynak.akis_baslat(f["url"], girdiler)
-    except kaynak.KaynakHatasi as e:
-        kayit_yaz(f"    !!! kaynak: {e}\n")
-        print(f"  [!] {f['ad']}: {e}")
-        return self.send_error(502, "Kaynak hazirlanamadi")
-    kayit_yaz(f"    ... ffmpeg ({f['mod']}): {ozet}\n")
-    try:
-        ilk = surec.stdout.read(kaynak.PARCA)  # ilk veri gelene kadar bekle
-        if not ilk:
-            kaynak.akis_bitir(f["url"], surec)
-            return self.send_error(502, "ffmpeg veri uretmedi")
-        kayit_yaz(f"    ... ilk veri {time.time() - baslangic:.1f} sn\n")
+    def test_akis(self):
+        """PoC: TS dosyasını Content-Length/Range olmadan gönderir (FFmpeg canlı çıktısını taklit eder)."""
+        dosya_yolu = FILM_KLASORU / "TS Uyumluluk Testi.ts"
+        if not dosya_yolu.exists():
+            return self.send_error(404)
         self.send_response(200)
         self.send_header("Content-Type", "video/mp2t")
         self.send_header("Connection", "close")
@@ -534,19 +425,130 @@ def _akis_aktar(self, f):
         self.close_connection = True
         if self.command == "HEAD":
             return
-        self.wfile.write(ilk)
-        while True:
-            veri = surec.stdout.read(kaynak.PARCA)
-            if not veri:
-                break
-            self.wfile.write(veri)
-    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-        pass  # TV akışı kapattı
-    finally:
-        kaynak.akis_bitir(f["url"], surec)
+        try:
+            with open(dosya_yolu, "rb") as d:
+                while True:
+                    veri = d.read(188 * 1024)
+                    if not veri:
+                        break
+                    self.wfile.write(veri)
+                    time.sleep(0.05)  # yayını kabaca gerçek zamana yaklaştır
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            pass
+
+    @staticmethod
+    def _kaynak_ac(adres, basliklar):
+        """Kaynağa bağlanır. Bağlantı hatalarında yeniden dener; HTTP hatalarını hemen iletir."""
+        son_hata = None
+        for deneme in range(1, BAGLANTI_DENEME + 1):
+            try:
+                return guvenlik.guvenli_ac(adres, basliklar, zaman_asimi=BAGLANTI_ZAMAN_ASIMI)
+            except (urllib.error.HTTPError, guvenlik.GuvenlikHatasi):
+                raise
+            except Exception as e:  # zaman aşımı, bağlantı reddi, DNS...
+                son_hata = e
+                kayit_yaz(f"    ... baglanti denemesi {deneme}/{BAGLANTI_DENEME} basarisiz: {e!r}"[:300] + "\n")
+                time.sleep(0.5)
+        raise son_hata
 
 
-Handler.akis_aktar = _akis_aktar
+    def link_aktar(self, f):
+        """İnternetteki videoyu çekip televizyona düz HTTP olarak iletir (Range destekli)."""
+        if f.get("mod", "dogrudan") != "dogrudan":
+            return self.akis_aktar(f)
+        basliklar = {
+            "User-Agent": kaynak.VARSAYILAN_UA,
+            **({"Range": self.headers["Range"]} if self.headers.get("Range") else {}),
+        }
+        # Daha önce yönlendirilen son adresi kullan (her sarmada çift bağlantı açılmasın)
+        hedef = f["url"]
+        onceki = _yonlendirmeler.get(f["url"])
+        if onceki and time.time() - onceki[0] < YONLENDIRME_SURESI:
+            hedef = onceki[1]
+        try:
+            try:
+                cevap = self._kaynak_ac(hedef, basliklar)
+            except urllib.error.HTTPError:
+                if hedef == f["url"]:
+                    raise
+                _yonlendirmeler.pop(f["url"], None)  # önbellekteki adres eskimiş: özgün adresle dene
+                cevap = self._kaynak_ac(f["url"], basliklar)
+            if cevap.geturl() != f["url"]:
+                _yonlendirmeler[f["url"]] = (time.time(), cevap.geturl())
+        except urllib.error.HTTPError as e:
+            kayit_yaz(f"    !!! link hatasi {e.code}: {f['url']}\n")
+            return self.send_error(502, f"Kaynak {e.code} dondu")
+        except guvenlik.GuvenlikHatasi as e:
+            kayit_yaz(f"    !!! guvenlik: {e}\n")
+            return self.send_error(403, "Kaynak adresine izin verilmiyor")
+        except Exception as e:  # ağ hatası, zaman aşımı vb.
+            kayit_yaz(f"    !!! link hatasi: {e!r}\n")
+            if "CERTIFICATE_VERIFY_FAILED" in repr(e) and SSL_KAYNAGI != "certifi":
+                print("  [!] https sertifika hatasi. Cozum: 'py -m pip install certifi' "
+                      "calistirip sunucuyu yeniden baslatin.")
+            return self.send_error(502, "Kaynaga ulasilamadi")
+        with cevap:
+            self.send_response(cevap.status)
+            tur = cevap.headers.get("Content-Type") or MIME.get("." + f["uzanti"], "video/mp4")
+            self.send_header("Content-Type", tur)
+            for baslik in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                if cevap.headers.get(baslik):
+                    self.send_header(baslik, cevap.headers[baslik])
+            if not cevap.headers.get("Content-Length"):
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            try:
+                while True:
+                    veri = cevap.read(PARCA)
+                    if not veri:
+                        break
+                    self.wfile.write(veri)
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                pass
+
+    def akis_aktar(self, f):
+        """HLS / DASH / web sayfası: ffmpeg ile MPEG-TS'e paketleyip canlı akıtır.
+        Uzunluk bilinmez, Range desteklenmez (TV'de doğrulandı: 200 + uzunluksuz TS oynuyor)."""
+        if self.command == "HEAD":
+            # Sadece başlık soruluyor: kaynağa gitme, ffmpeg başlatma
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        baslangic = time.time()
+        try:
+            girdiler = kaynak.girdileri_hazirla(f)
+            surec, ozet = kaynak.akis_baslat(f["url"], girdiler)
+        except (kaynak.KaynakHatasi, guvenlik.GuvenlikHatasi) as e:
+            kayit_yaz(f"    !!! kaynak: {e}\n")
+            print(f"  [!] {f['ad']}: {guvenlik.maskele(str(e))}")
+            return self.send_error(502, "Kaynak hazirlanamadi")
+        kayit_yaz(f"    ... ffmpeg ({f['mod']}): {ozet}\n")
+        try:
+            ilk = kaynak.ilk_veriyi_bekle(surec)
+            if not ilk:
+                kayit_yaz(f"    !!! ffmpeg {time.time() - baslangic:.0f} sn icinde veri uretmedi\n")
+                return self.send_error(502, "ffmpeg veri uretmedi")
+            kayit_yaz(f"    ... ilk veri {time.time() - baslangic:.1f} sn\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(ilk)
+            while True:
+                veri = surec.stdout.read(kaynak.PARCA)
+                if not veri:
+                    break
+                self.wfile.write(veri)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            pass  # TV akışı kapattı
+        finally:
+            kaynak.akis_bitir(f["url"], surec)
 
 
 class Sunucu(ThreadingHTTPServer):
@@ -568,7 +570,6 @@ def main():
         print(f"  Port {PORT} kullanimda, {YEDEK_PORT} deneniyor...")
         PORT = YEDEK_PORT
         sunucu = Sunucu(("0.0.0.0", PORT), Handler)
-    sunucu.daemon_threads = True
     ip = yerel_ip()
     _, filmler = tara()
     adres = f"http://{ip}" if PORT == 80 else f"http://{ip}:{PORT}"
@@ -579,7 +580,7 @@ def main():
     if PORT == 80:
         print(f"  (TV'de sadece {ip} yazmak da yeterli olabilir)")
     print(f"  Kullanici adi : {KULLANICI}")
-    print(f"  Sifre         : {SIFRE}")
+    print(f"  Sifre         : {'*' * len(SIFRE)}  (ayarlar.json)")
     print(f"  Film klasoru  : {FILM_KLASORU}")
     print(f"  Bulunan film  : {len(filmler)}")
     print(f"  Link paneli   : {adres}/ekle  (telefondan)")
@@ -587,14 +588,25 @@ def main():
     arac = kaynak.araclar()
     print(f"  ffmpeg        : {'var' if arac['ffmpeg'] else 'YOK (HLS/DASH/sayfa calismaz)'}")
     print(f"  yt-dlp        : {arac['yt-dlp'] or 'YOK (sayfa linkleri calismaz)'}")
+    if SIFRE in ("1234", "") or len(SIFRE) < 6:
+        print("  [!] Sifre zayif. ayarlar.json'da degistirip TV'deki Xtream girisini guncelleyin.")
     print("=" * 52)
     kayit_yaz(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} sunucu basladi: {adres} =====\n")
     print("  Kapatmak icin bu pencerede Ctrl+C")
     print()
+
+    def _durdur(*_):
+        raise KeyboardInterrupt
+    for ad in ("SIGTERM", "SIGBREAK"):  # servis yöneticisi / Ctrl+Break ile de temiz kapan
+        if hasattr(signal, ad):
+            signal.signal(getattr(signal, ad), _durdur)
     try:
         sunucu.serve_forever()
     except KeyboardInterrupt:
         print("\nSunucu kapatildi.")
+    finally:
+        kaynak.hepsini_kapat()
+        sunucu.server_close()
 
 
 if __name__ == "__main__":
