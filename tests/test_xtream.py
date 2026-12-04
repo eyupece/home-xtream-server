@@ -297,6 +297,10 @@ class EntegrasyonTesti(unittest.TestCase):
                     veri = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n/engelli-yonlendirme.ts\n#EXT-X-ENDLIST\n"
                     veri = veri.replace(b"engelli-yonlendirme.ts", b"engelli-yonlendirme?u=.ts")
                     tur = "application/octet-stream"
+                elif yol == "/kesintili":
+                    veri = (cls.dizin / "vod.m3u8").read_bytes().replace(
+                        b"#EXTINF", b"#EXT-X-DISCONTINUITY\n#EXTINF", 1)
+                    tur = "application/octet-stream"
                 elif yol == "/hls-master-eski":
                     # Eski Apple örnekleri gibi: RESOLUTION yok, yalnız ses içeren varyant en yüksek bantta
                     veri = (b'#EXTM3U\n'
@@ -343,6 +347,7 @@ class EntegrasyonTesti(unittest.TestCase):
         self.addCleanup(self.kaynaklar.close)
         self.kaynaklar.enter_context(patch.dict(guvenlik.AYAR, hls_vod_sarma=False, playwright=False, maks_yukseklik=1080))
         self.kaynaklar.enter_context(patch.object(kaynak, "_hazir_onbellek", kaynak._Onbellek(120)))
+        self.kaynaklar.enter_context(patch.object(kaynak, "_ts_onbellek", kaynak._Onbellek(120)))
         self.calisma = Path(self.kaynaklar.enter_context(tempfile.TemporaryDirectory()))
         self.link = self.calisma / "linkler.txt"
         self.kaynaklar.enter_context(patch.object(server, "LINK_DOSYASI", self.link))
@@ -424,7 +429,12 @@ class EntegrasyonTesti(unittest.TestCase):
                     plan.assert_not_called()
                 kod, h, veri = self._istek(yol)
                 self.assertEqual((kod, h["Content-Type"], veri[:1]), (200, "video/mp2t", b"\x47"))
-                self.assertIsNone(h.get("Content-Length"))
+                if hedef == "/manifest":
+                    # Sonlu HLS: parçalar tek TS dosyası olarak birleştirilir, boyut bilinir (sarma)
+                    self.assertEqual(int(h["Content-Length"]), len(self._birlesik_beklenen("vod.m3u8")))
+                else:
+                    # DASH: FFmpeg ile uzunluğu bilinmeyen akış
+                    self.assertIsNone(h.get("Content-Length"))
 
     def test_720_kucultme_panel_ve_gercek_cikti(self):
         guvenlik.AYAR["maks_yukseklik"] = 720
@@ -469,6 +479,59 @@ class EntegrasyonTesti(unittest.TestCase):
         # 360p fixture: 240p sınırında ffprobe denetimi VOD yolunu reddeder, TS akışı kalır
         self.kaynaklar.enter_context(patch.dict(guvenlik.AYAR, maks_yukseklik=240))
         self.assertIsNone(kaynak.hazir_kaynak(self.orijin + "/hls-master-eski", yenile=True)["vod_adresi"])
+
+    def _birlesik_beklenen(self, liste):
+        """Medya listesindeki parçaları (bayt aralıkları dahil) diskteki dosyalardan birleştirir."""
+        veri, aralik, son = b"", None, {}
+        for satir in (self.dizin / liste).read_text().splitlines():
+            if satir.startswith("#EXT-X-BYTERANGE:"):
+                n, _, o = satir.split(":", 1)[1].partition("@")
+                aralik = (int(n), int(o) if o else None)
+            elif satir and not satir.startswith("#"):
+                icerik = (self.dizin / satir).read_bytes()
+                if aralik:
+                    n, o = aralik
+                    o = son.get(satir, 0) if o is None else o
+                    son[satir] = o + n
+                    icerik = icerik[o:o + n]
+                veri += icerik
+                aralik = None
+        return veri
+
+    def test_hls_ts_birlestirme_ve_sarma(self):
+        for kaynak_yolu, liste in (("/manifest", "vod.m3u8"), ("/bayt.m3u8", "bayt.m3u8")):
+            with self.subTest(liste=liste):
+                beklenen = self._birlesik_beklenen(liste)
+                yol = self._oynatma_adresi(kaynak_yolu, "ts")
+                with patch("kaynak.akis_baslat") as ffmpeg:
+                    kod, h, veri = self._istek(yol, baslik={"Range": "bytes=0-"})
+                    self.assertEqual((kod, int(h["Content-Length"]), h["Content-Type"]),
+                                     (206, len(beklenen), "video/mp2t"))
+                    self.assertEqual(veri, beklenen)
+                    # Parça sınırını aşan bir sarma
+                    bas, son = len(beklenen) // 3, 2 * len(beklenen) // 3
+                    kod, h, veri = self._istek(yol, baslik={"Range": f"bytes={bas}-{son}"})
+                    self.assertEqual((kod, h["Content-Range"], veri),
+                                     (206, f"bytes {bas}-{son}/{len(beklenen)}", beklenen[bas:son + 1]))
+                    kod, h, _ = self._istek(yol, baslik={"Range": f"bytes={len(beklenen) + 5}-"})
+                    self.assertEqual(kod, 416)
+                    kod, h, veri = self._istek(yol, "HEAD")
+                    self.assertEqual((kod, int(h["Content-Length"]), veri), (200, len(beklenen), b""))
+                    ffmpeg.assert_not_called()
+                rapor = kaynak.kaynak_incele(self.orijin + kaynak_yolu)
+                self.assertTrue(rapor["ts_birlesik"], rapor)
+                self.assertIn("ileri/geri sarma kullanılabilir", rapor["islem"])
+
+    def test_hls_ts_birlestirme_uygun_degilse_ffmpeg(self):
+        # Kesintili liste uç uca eklenemez; Canlı bölümü de her zaman FFmpeg akışını kullanır
+        self.assertIsNone(medya_ag.ts_parcalari(self.orijin + "/kesintili", kaynak.BASLIKLAR))
+        for kaynak_yolu, tur in (("/kesintili", "movie"), ("/manifest", "live")):
+            with self.subTest(kaynak=kaynak_yolu, tur=tur):
+                yol = self._oynatma_adresi(kaynak_yolu, "ts", tur)
+                with patch("kaynak.akis_baslat", side_effect=kaynak.KaynakHatasi("ffmpeg cagrildi")) as ffmpeg:
+                    kod, _, _ = self._istek(yol)
+                self.assertEqual(kod, 502)
+                ffmpeg.assert_called_once()
 
     def test_hls_canli_ayri(self):
         guvenlik.AYAR["hls_vod_sarma"] = True

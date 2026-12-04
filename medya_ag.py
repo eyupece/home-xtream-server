@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
@@ -164,6 +165,80 @@ def hls_sonlu(adres, basliklar, yukseklik):
         tek_parca = tek_parca and uygun
         adres = _adres(adres, secilen)
     return None
+
+
+# ---------------------------------------------------------------- HLS -> tek TS dosyası
+TS_PARCA_SINIRI = 4096
+_TS_BOYUT_ISCI = 8
+
+
+def _ts_mi(veri):
+    return len(veri) >= 376 and veri[0] == veri[188] == 0x47 and (len(veri) < 564 or veri[376] == 0x47)
+
+
+def _parca_boyutu(adres, basliklar):
+    """Parçanın bayt boyutu: önce HEAD (Content-Length), olmazsa 1 baytlık Range (Content-Range)."""
+    try:
+        with guvenlik.guvenli_ac(adres, basliklar, metod="HEAD") as cevap:
+            if (uzunluk := cevap.headers.get("Content-Length")) and int(uzunluk) > 0:
+                return int(uzunluk)
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code not in (403, 405, 501):
+            raise
+    with guvenlik.guvenli_ac(adres, {**basliklar, "Range": "bytes=0-0"}) as cevap:
+        aralik = cevap.headers.get("Content-Range", "")
+        if cevap.status == 206 and "/" in aralik and aralik.rsplit("/", 1)[1].isdigit():
+            return int(aralik.rsplit("/", 1)[1])
+        if (uzunluk := cevap.headers.get("Content-Length")) and cevap.status == 200:
+            return int(uzunluk)
+    raise guvenlik.GuvenlikHatasi("HLS parçasının boyutu öğrenilemedi.")
+
+
+def ts_parcalari(adres, basliklar):
+    """Sonlu bir HLS medya listesindeki MPEG-TS parçalarını, TV'ye tek ve boyutu belli bir TS
+    dosyası olarak sunmak için çıkarır. Dönüş: [(adres, kaynak_ofseti, uzunluk), ...]
+    Uygun değilse (fMP4, kesinti, şifre, TS olmayan parça) None döner; çağıran FFmpeg akışına düşer."""
+    with guvenlik.guvenli_ac(adres, basliklar) as cevap:
+        adres = cevap.geturl()
+        veri = sinirli_oku(cevap, MANIFEST_SINIRI)
+    satirlar = [s.strip() for s in hls_satirlari(veri)]  # anahtarlı/DRM listeleri burada reddedilir
+    if "#EXT-X-ENDLIST" not in satirlar:
+        return None
+    if any(s.startswith(("#EXT-X-MAP", "#EXT-X-DISCONTINUITY:", "#EXT-X-GAP"))
+           or s == "#EXT-X-DISCONTINUITY" for s in satirlar):
+        return None  # fMP4 başlangıç parçası veya zaman damgası kesintisi: uç uca eklenemez
+    parcalar, aralik, son_bitis = [], None, {}
+    for satir in satirlar:
+        if satir.startswith("#EXT-X-BYTERANGE:"):
+            uzunluk, _, ofset = satir.partition(":")[2].partition("@")
+            aralik = (int(uzunluk), int(ofset) if ofset else None)
+        elif satir and not satir.startswith("#"):
+            parca = _adres(adres, satir)
+            if aralik:
+                uzunluk, ofset = aralik
+                ofset = son_bitis.get(parca, 0) if ofset is None else ofset
+                son_bitis[parca] = ofset + uzunluk
+                parcalar.append([parca, ofset, uzunluk])
+            else:
+                parcalar.append([parca, 0, None])
+            aralik = None
+            if len(parcalar) > TS_PARCA_SINIRI:
+                return None
+    if not parcalar:
+        return None
+    # İlk parça gerçekten MPEG-TS mi? (fMP4/AAC parçaları uç uca eklenemez)
+    ilk, ofset, _ = parcalar[0]
+    with guvenlik.guvenli_ac(ilk, {**basliklar, "Range": f"bytes={ofset}-{ofset + 563}"}) as cevap:
+        bas = cevap.read(564 if cevap.status == 206 else ofset + 564)[-564:]
+    if not _ts_mi(bas):
+        return None
+    eksik = [p for p in parcalar if p[2] is None]
+    if eksik:
+        with ThreadPoolExecutor(_TS_BOYUT_ISCI) as havuz:
+            for p, boyut in zip(eksik, havuz.map(lambda p: _parca_boyutu(p[0], basliklar), eksik)):
+                p[2] = boyut
+    return [tuple(p) for p in parcalar]
 
 
 def kopyala(cevap, cikti, bas=b""):
