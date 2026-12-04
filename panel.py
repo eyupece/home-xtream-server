@@ -34,7 +34,8 @@ import kaynak
 _ayar = {}
 _kilit = threading.Lock()
 _test_sinir = threading.Semaphore(2)
-_testler = {}            # (adres, zorla) -> rapor
+_testler = kaynak._Onbellek(600, 256)
+_bekleyen = set()
 _testler_kilit = threading.Lock()
 
 MOD_ETIKET = {
@@ -79,9 +80,15 @@ def _satir_coz(satir):
     alanlar = [x.strip() for x in s.split("|")]
     if len(alanlar) < 2 or not alanlar[1].lower().startswith(("http://", "https://")):
         return None
-    zorla = alanlar[2].lower() if len(alanlar) > 2 else ""
-    return {"ad": alanlar[0], "adres": alanlar[1], "zorla": zorla,
-            "mod": kaynak.mod_belirle(alanlar[1], zorla), "ozet": _ozet(satir)}
+    ham = alanlar[2].lower() if len(alanlar) > 2 else ""
+    zorla = ham if ham in kaynak.MODLAR else ""
+    ipucu = ham.removeprefix("auto:") if ham.startswith("auto:") else ""
+    adres = alanlar[1]
+    if guvenlik.url_bicim_hatasi(adres):
+        return None
+    return {"ad": alanlar[0], "adres": adres, "zorla": zorla, "ipucu": ipucu,
+            "mod": kaynak.mod_belirle(adres, zorla or ("akis" if ipucu == "hls" else ipucu)),
+            "ozet": _ozet(satir)}
 
 
 def linkleri_listele():
@@ -162,43 +169,46 @@ def link_sil(ozet):
     return None
 
 
-def _turu_kaydet(adres, onerilen):
-    """Test türü kesinleştirdiyse ve tür elle seçilmemişse 3. alanı yazar."""
+def _turu_kaydet(adres, ipucu):
+    """Analiz ipucu varsayılan seçimi günceller ve satırın Xtream kimliğini korur."""
     with _kilit:
         satirlar = _satirlari_oku()
         for i, s in enumerate(satirlar):
             l = _satir_coz(s)
-            if l and l["adres"] == adres and not l["zorla"] and l["mod"] != onerilen:
-                satirlar[i] = _satir(l["ad"], adres, onerilen)
+            if l and l["adres"] == adres and not l["zorla"] and l["ipucu"] != ipucu:
+                satirlar[i] = _satir(l["ad"], adres, "auto:" + ipucu)
                 _satirlari_yaz(satirlar)
-                return True
-    return False
+                return
 
 
 # ---------------------------------------------------------------- arka plan testleri
 def test_baslat(adres, zorla):
     anahtar = (adres, zorla)
     with _testler_kilit:
-        if _testler.get(anahtar, {}).get("durum") == "calisiyor":
+        if anahtar in _bekleyen or len(_bekleyen) >= 32:
             return
-        _testler[anahtar] = {"durum": "calisiyor", "baslangic": time.time()}
+        _bekleyen.add(anahtar)
 
     def _calistir():
-        with _test_sinir:
-            rapor = kaynak.kaynak_incele(adres, zorla)
-        with _testler_kilit:
-            _testler[anahtar] = rapor
-        if rapor.get("durum") == "tamam" and not zorla:
-            if _turu_kaydet(adres, rapor["onerilen_mod"]):
-                with _testler_kilit:  # satır artık 3. alanla kayıtlı
-                    _testler[(adres, rapor["onerilen_mod"])] = rapor
+        try:
+            with _test_sinir:
+                rapor = kaynak.kaynak_incele(adres, zorla, yenile=True)
+                if rapor["durum"] == "tamam" and not zorla:
+                    _turu_kaydet(adres, "hls" if rapor["vod"] else rapor["onerilen_mod"])
+            _testler.koy(anahtar, rapor)
+        finally:
+            with _testler_kilit:
+                _bekleyen.remove(anahtar)
 
     threading.Thread(target=_calistir, daemon=True).start()
 
 
 def _rapor(l):
+    anahtar = (l["adres"], l["zorla"])
     with _testler_kilit:
-        return _testler.get((l["adres"], l["zorla"]))
+        if anahtar in _bekleyen:
+            return {"durum": "calisiyor"}
+    return _testler.al(anahtar)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -335,7 +345,7 @@ def _rapor_html(r):
     if r.get("durum") == "calisiyor":
         return '<div class="rapor bekle">⏳ Test ediliyor…</div>'
     if r.get("durum") == "hata":
-        return f'<div class="rapor kotu">✗ <b>Oynatılamaz.</b> {e(r.get("hata", ""))} <small>({r.get("sure")} sn)</small></div>'
+        return f'<div class="rapor kotu">✗ <b>Analiz başarısız.</b> {e(r.get("hata", ""))} <small>({r.get("sure")} sn)</small></div>'
     sinif = "uyari" if r.get("donusum") else "ok"
     satirlar = [f"✓ <b>{e(r.get('tur', ''))}</b>",
                 f"Video: {e(r.get('video', ''))} · Ses: {e(r.get('ses', ''))}"
@@ -352,7 +362,7 @@ def _gizli(h=None):
 
 def _mod_secimi(secili=""):
     secenekler = [("", "Otomatik algıla"), ("dogrudan", "Doğrudan dosya (MP4/TS)"),
-                  ("akis", "Akış (HLS/DASH, ffmpeg)"), ("sayfa", "Web sayfası (yt-dlp)")]
+                  ("akis", "Akış (HLS/DASH, ffmpeg)"), ("sayfa", "Web sayfası")]
     return ('<select id="mod" name="mod">' + "".join(
         f'<option value="{d}"{" selected" if d == secili else ""}>{a}</option>' for d, a in secenekler)
         + "</select>")
@@ -412,7 +422,7 @@ def _sayfa(mesaj="", hata="", on_adres=""):
 <button>Ekle ve test et</button></form>
 <h2>Listedekiler ({len(linkler)})</h2><ul>{ogeler}</ul>
 <p class="not">Yeni linkler TV'de Xtream → <b>Linkler</b> kategorisinde, listeye tekrar girince görünür.
-Yeşil: doğrudan oynar (sarma var). Sarı: ffmpeg ile oynar. Kırmızı: oynatılamaz.</p>
+Test, sunucunun seçtiği aktarım yolunu gösterir. Cihazda oynatma ve sarma kullanılan TV uygulamasına bağlıdır.</p>
 </main>{_JS}</body></html>"""
 
 

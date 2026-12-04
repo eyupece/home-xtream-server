@@ -12,7 +12,10 @@ panel.py (link paneli), guvenlik.py (ayarlar, yerel ağ, SSRF, maskeleme, CSRF)
 """
 
 import hashlib
+import http.client
 import json
+import re
+import secrets
 import signal
 import socket
 import sys
@@ -21,6 +24,7 @@ import urllib.error
 
 import guvenlik
 import kaynak
+import medya_ag
 import panel
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,10 +57,8 @@ LINK_DOSYASI = Path(__file__).resolve().parent / "linkler.txt"
 LINK_KATEGORI = "Linkler"
 
 SSL_KAYNAGI = guvenlik.SSL_KAYNAGI
-BAGLANTI_DENEME = 3
-BAGLANTI_ZAMAN_ASIMI = 12
-YONLENDIRME_SURESI = 600
-_yonlendirmeler = {}  # özgün adres -> (zaman, son adres)
+_hls_oturumlari = kaynak._Onbellek(6 * 3600, 16)
+_BAGLANTI_KESILDI = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
 
 
 def kayit_yaz(metin):
@@ -93,8 +95,6 @@ def tara():
     """Film klasörünü tarar. Alt klasörler kategori olur."""
     kategoriler = {}
     filmler = {}
-    if not FILM_KLASORU.exists():
-        return kategoriler, filmler
     for yol in sorted(FILM_KLASORU.rglob("*")):
         if not yol.is_file() or yol.suffix.lower() not in VIDEO_UZANTILARI:
             continue
@@ -118,32 +118,46 @@ def tara():
 
 def linkleri_ekle(kategoriler, filmler):
     """linkler.txt içindeki 'Ad | adres' satırlarını listeye ekler."""
-    if not LINK_DOSYASI.exists():
+    try:
+        degistirme_zamani = str(int(LINK_DOSYASI.stat().st_mtime))
+    except FileNotFoundError:
         return
     kat_id = str(kararli_id("kat:" + LINK_KATEGORI, 1_000_000))
-    for satir in LINK_DOSYASI.read_text(encoding="utf-8-sig").splitlines():
-        satir = satir.strip()
-        if not satir or satir.startswith("#") or "|" not in satir:
-            continue
-        alanlar = [x.strip() for x in satir.split("|")]
-        ad, adres = alanlar[0], alanlar[1]
-        zorla = alanlar[2] if len(alanlar) > 2 else ""
-        if not adres.lower().startswith(("http://", "https://")):
-            continue
-        mod = kaynak.mod_belirle(adres, zorla)
-        if mod == "dogrudan":
-            uzanti = Path(urlparse(adres).path).suffix.lower().lstrip(".") or "mp4"
-            if "." + uzanti not in VIDEO_UZANTILARI:
-                uzanti = "mp4"
+    for l in panel.linkleri_listele():
+        ad, adres, zorla, mod = l["ad"], l["adres"], l["zorla"], l["mod"]
+        analiz = kaynak.hazir_onbellekten(adres, zorla)
+        if analiz:
+            mod = analiz["mod"]
+        vod = AYAR["hls_vod_sarma"] and (bool(analiz["vod_adresi"]) if analiz else l["ipucu"] == "hls")
+        if vod:
+            uzanti = "m3u8"
+        elif mod == "dogrudan":
+            uzanti = "ts" if urlparse(adres).path.lower().endswith(".ts") or (
+                analiz and analiz["tur_kodu"] == "ts") else "mp4"
         else:
-            uzanti = "ts"  # HLS/DASH/sayfa -> ffmpeg ile MPEG-TS
+            uzanti = "ts"
         kategoriler[kat_id] = LINK_KATEGORI
-        # Mod elle zorlanmışsa aynı adres ayrı bir kayıt olur (mevcut ID'ler değişmez)
-        anahtar = "link:" + adres + (f"|{zorla.lower()}" if zorla else "")
+        anahtar = "link:" + adres + (f"|{zorla}" if zorla else "")
         filmler[kararli_id(anahtar, 9_000_000)] = {
-            "url": adres, "ad": ad or adres, "uzanti": uzanti, "mod": mod,
-            "kat_id": kat_id, "eklenme": str(int(LINK_DOSYASI.stat().st_mtime)),
+            "url": adres, "ad": ad or adres, "uzanti": uzanti, "mod": mod, "zorla": zorla,
+            "kat_id": kat_id, "eklenme": degistirme_zamani,
+            "sure_sn": analiz["plan"]["sure_sn"] if analiz and vod else None,
         }
+
+
+def _bayt_araligi(aralik, boyut):
+    """Tek bayt aralığı. Bozuk/çoklu aralık yok sayılır, geçerli ama boş aralık 416 olur."""
+    eslesme = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", (aralik or "").strip(), re.I)
+    if not eslesme or not any(eslesme.groups()):
+        return 200, 0, boyut - 1
+    a, b = eslesme.groups()
+    if a and b and int(b) < int(a):
+        return 200, 0, boyut - 1
+    if a:
+        bas, son = int(a), min(int(b), boyut - 1) if b else boyut - 1
+    else:
+        bas, son = max(0, boyut - int(b)), boyut - 1
+    return (206 if bas <= son else 416), bas, son
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -157,13 +171,12 @@ class Handler(BaseHTTPRequestHandler):
         sys.stdout.write(guvenlik.maskele(satir))
         kayit_yaz(satir)
 
-    def istek_kaydet(self, govde=""):
+    def istek_kaydet(self):
         """Gelen isteği tüm başlıklarıyla dosyaya yazar (hata ayıklama için)."""
         basliklar = "".join(f"    {k}: {'***' if k.lower() == 'authorization' else v}\n"
                             for k, v in self.headers.items())
         kayit_yaz(f"\n>>> {datetime.now():%H:%M:%S} {self.client_address[0]} "
-                  f"{self.command} {self.path}\n{basliklar}"
-                  + (f"    [govde] {govde}\n" if govde else ""))
+                  f"{self.command} {self.path}\n{basliklar}")
 
     def json_gonder(self, veri, kod=200):
         govde = json.dumps(veri, ensure_ascii=False).encode("utf-8")
@@ -189,7 +202,8 @@ class Handler(BaseHTTPRequestHandler):
         return f"http://{host}"
 
     def film_url(self, tur, fid, f):
-        return f"{self.taban_url()}/{tur}/{KULLANICI}/{SIFRE}/{fid}.{f['uzanti']}"
+        uzanti = "ts" if tur == "live" and f["uzanti"] == "m3u8" else f["uzanti"]
+        return f"{self.taban_url()}/{tur}/{KULLANICI}/{SIFRE}/{fid}.{uzanti}"
 
     def yetkili(self, k, s):
         return k == KULLANICI and s == SIFRE
@@ -210,21 +224,25 @@ class Handler(BaseHTTPRequestHandler):
         if self._istemci_reddet():
             return
         # Bazı uygulamalar giriş bilgilerini POST ile gönderir
-        uzunluk = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
+        try:
+            uzunluk = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            uzunluk = -1
+        if not 0 <= uzunluk <= 64 * 1024:
+            self.close_connection = True
+            return self.send_error(400 if uzunluk < 0 else 413)
         govde = self.rfile.read(uzunluk).decode("utf-8", "ignore") if uzunluk else ""
-        self._post_parametreleri = parse_qs(govde)
-        self.istek_kaydet(govde)
-        self._kaydedildi = True
-        self.do_GET()
+        self._istegi_isle(parse_qs(govde))
 
     def do_GET(self):
-        if not getattr(self, "_kaydedildi", False):
-            if self._istemci_reddet():
-                return
-            self.istek_kaydet()
+        if not self._istemci_reddet():
+            self._istegi_isle()
+
+    def _istegi_isle(self, post=None):
+        self.istek_kaydet()
         url = urlparse(self.path)
         q = parse_qs(url.query)
-        q.update(getattr(self, "_post_parametreleri", {}))
+        q.update(post or {})
         p = lambda ad: (q.get(ad) or [""])[0]
         yol = url.path.rstrip("/") or "/"
 
@@ -237,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         if yol == "/xmltv.php":
             return self.metin_gonder('<?xml version="1.0" encoding="UTF-8"?><tv></tv>',
                                      "application/xml; charset=utf-8")
+        if yol.startswith("/hls/"):
+            return self.hls_parca(yol)
         if yol.startswith(("/movie/", "/live/")) or yol.count("/") == 3:
             return self.film_gonder(yol)
         if yol in ("/test-akis", "/test-akis.ts"):
@@ -307,9 +327,10 @@ class Handler(BaseHTTPRequestHandler):
                 f = None
             if not f:
                 return self.json_gonder({"info": [], "movie_data": []})
+            sure = int(f.get("sure_sn") or 0)
             return self.json_gonder({
                 "info": {"name": f["ad"], "movie_image": "", "plot": "", "genre": "",
-                         "releasedate": "", "duration": "", "duration_secs": 0, "rating": ""},
+                         "releasedate": "", "duration": panel._sure_metni(sure), "duration_secs": sure, "rating": ""},
                 "movie_data": {"stream_id": int(p("vod_id")), "name": f["ad"], "added": f["eklenme"],
                                "category_id": f["kat_id"], "container_extension": f["uzanti"]},
             })
@@ -369,30 +390,20 @@ class Handler(BaseHTTPRequestHandler):
         if not f:
             return self.send_error(404)
         if "url" in f:
-            return self.link_aktar(f)
+            vod = yol.startswith("/movie/") and yol.lower().endswith(".m3u8")
+            return self.link_aktar(f, vod)
 
         boyut = f["boyut"]
-        bas, son = 0, boyut - 1
-        aralik = self.headers.get("Range")
-        if aralik and aralik.startswith("bytes="):
-            a, _, b = aralik[6:].split(",")[0].partition("-")
-            if a.strip():
-                bas = int(a)
-                if b.strip():
-                    son = min(int(b), boyut - 1)
-            elif b.strip():
-                bas = max(0, boyut - int(b))
-            if bas >= boyut:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{boyut}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self.send_response(206)
+        aralik = self.headers.get("Range") if self.command == "GET" else None
+        durum, bas, son = _bayt_araligi(aralik, boyut)
+        self.send_response(durum)
+        if durum == 416:
+            self.send_header("Content-Range", f"bytes */{boyut}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if durum == 206:
             self.send_header("Content-Range", f"bytes {bas}-{son}/{boyut}")
-        else:
-            self.send_response(200)
-
         uzunluk = son - bas + 1
         self.send_header("Content-Type", MIME.get("." + f["uzanti"], "application/octet-stream"))
         self.send_header("Accept-Ranges", "bytes")
@@ -436,119 +447,139 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
 
-    @staticmethod
-    def _kaynak_ac(adres, basliklar):
-        """Kaynağa bağlanır. Bağlantı hatalarında yeniden dener; HTTP hatalarını hemen iletir."""
-        son_hata = None
-        for deneme in range(1, BAGLANTI_DENEME + 1):
-            try:
-                return guvenlik.guvenli_ac(adres, basliklar, zaman_asimi=BAGLANTI_ZAMAN_ASIMI)
-            except (urllib.error.HTTPError, guvenlik.GuvenlikHatasi):
-                raise
-            except Exception as e:  # zaman aşımı, bağlantı reddi, DNS...
-                son_hata = e
-                kayit_yaz(f"    ... baglanti denemesi {deneme}/{BAGLANTI_DENEME} basarisiz: {e!r}"[:300] + "\n")
-                time.sleep(0.5)
-        raise son_hata
+    def _medya_basliklari(self, kod, tur, basliklar=()):
+        self.send_response(kod)
+        self.send_header("Content-Type", tur)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'")
+        for k, v in basliklar:
+            self.send_header(k, v)
+        self.end_headers()
 
-
-    def link_aktar(self, f):
-        """İnternetteki videoyu çekip televizyona düz HTTP olarak iletir (Range destekli)."""
-        if f.get("mod", "dogrudan") != "dogrudan":
-            return self.akis_aktar(f)
-        basliklar = {
-            "User-Agent": kaynak.VARSAYILAN_UA,
-            **({"Range": self.headers["Range"]} if self.headers.get("Range") else {}),
-        }
-        # Daha önce yönlendirilen son adresi kullan (her sarmada çift bağlantı açılmasın)
-        hedef = f["url"]
-        onceki = _yonlendirmeler.get(f["url"])
-        if onceki and time.time() - onceki[0] < YONLENDIRME_SURESI:
-            hedef = onceki[1]
+    def _uzak_medya(self, adres, basliklar, tur):
+        basliklar = dict(basliklar)
+        if self.command == "GET":
+            for baslik in ("Range", "If-Range"):
+                if self.headers.get(baslik):
+                    basliklar[baslik] = self.headers[baslik]
         try:
-            try:
-                cevap = self._kaynak_ac(hedef, basliklar)
-            except urllib.error.HTTPError:
-                if hedef == f["url"]:
-                    raise
-                _yonlendirmeler.pop(f["url"], None)  # önbellekteki adres eskimiş: özgün adresle dene
-                cevap = self._kaynak_ac(f["url"], basliklar)
-            if cevap.geturl() != f["url"]:
-                _yonlendirmeler[f["url"]] = (time.time(), cevap.geturl())
+            cevap = guvenlik.guvenli_ac(adres, basliklar, metod="HEAD" if self.command == "HEAD" else "GET")
         except urllib.error.HTTPError as e:
-            kayit_yaz(f"    !!! link hatasi {e.code}: {f['url']}\n")
-            return self.send_error(502, f"Kaynak {e.code} dondu")
-        except guvenlik.GuvenlikHatasi as e:
-            kayit_yaz(f"    !!! guvenlik: {e}\n")
-            return self.send_error(403, "Kaynak adresine izin verilmiyor")
-        except Exception as e:  # ağ hatası, zaman aşımı vb.
-            kayit_yaz(f"    !!! link hatasi: {e!r}\n")
-            if "CERTIFICATE_VERIFY_FAILED" in repr(e) and SSL_KAYNAGI != "certifi":
-                print("  [!] https sertifika hatasi. Cozum: 'py -m pip install certifi' "
-                      "calistirip sunucuyu yeniden baslatin.")
-            return self.send_error(502, "Kaynaga ulasilamadi")
+            with e:
+                if e.code == 416:
+                    basliklar = [("Content-Length", "0")]
+                    if aralik := e.headers.get("Content-Range"):
+                        basliklar.append(("Content-Range", aralik))
+                    return self._medya_basliklari(416, tur, basliklar)
+                if self.command == "HEAD" and e.code in (405, 501):
+                    return self._medya_basliklari(200, tur)
+                raise
         with cevap:
-            self.send_response(cevap.status)
-            tur = cevap.headers.get("Content-Type") or MIME.get("." + f["uzanti"], "video/mp4")
-            self.send_header("Content-Type", tur)
-            for baslik in ("Content-Length", "Content-Range", "Accept-Ranges"):
-                if cevap.headers.get(baslik):
-                    self.send_header(baslik, cevap.headers[baslik])
-            if not cevap.headers.get("Content-Length"):
-                self.send_header("Connection", "close")
+            basliklar = [(k, cevap.headers[k]) for k in ("Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified")
+                         if k in cevap.headers]
+            if self.command != "HEAD" and "Content-Length" not in cevap.headers:
+                basliklar.append(("Connection", "close"))
                 self.close_connection = True
-            self.end_headers()
-            if self.command == "HEAD":
-                return
-            try:
-                while True:
-                    veri = cevap.read(PARCA)
-                    if not veri:
-                        break
-                    self.wfile.write(veri)
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-                pass
+            self._medya_basliklari(cevap.status, tur, basliklar)
+            if self.command != "HEAD":
+                try:
+                    medya_ag.kopyala(cevap, self.wfile)
+                except (OSError, http.client.HTTPException):
+                    self.close_connection = True
 
-    def akis_aktar(self, f):
-        """HLS / DASH / web sayfası: ffmpeg ile MPEG-TS'e paketleyip canlı akıtır.
-        Uzunluk bilinmez, Range desteklenmez (TV'de doğrulandı: 200 + uzunluksuz TS oynuyor)."""
-        if self.command == "HEAD":
-            # Sadece başlık soruluyor: kaynağa gitme, ffmpeg başlatma
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp2t")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        baslangic = time.time()
+    def link_aktar(self, f, vod=False):
+        zorla = f.get("zorla", "")
         try:
-            girdiler = kaynak.girdileri_hazirla(f)
-            surec, ozet = kaynak.akis_baslat(f["url"], girdiler)
-        except (kaynak.KaynakHatasi, guvenlik.GuvenlikHatasi) as e:
-            kayit_yaz(f"    !!! kaynak: {e}\n")
-            print(f"  [!] {f['ad']}: {guvenlik.maskele(str(e))}")
-            return self.send_error(502, "Kaynak hazirlanamadi")
-        kayit_yaz(f"    ... ffmpeg ({f['mod']}): {ozet}\n")
+            if self.command == "HEAD":
+                ozet = kaynak.hazir_onbellekten(f["url"], zorla)
+                if vod and AYAR["hls_vod_sarma"] and (ozet is None or ozet["vod_adresi"]):
+                    return self._medya_basliklari(200, medya_ag.MIME_HLS)
+                dogrudan = ozet["dogrudan"] if ozet else f["mod"] == "dogrudan"
+                if dogrudan:
+                    tur = ozet["tur_kodu"] if ozet else f["uzanti"]
+                    return self._uzak_medya(f["url"], kaynak.BASLIKLAR, MIME.get("." + tur, "video/mp4"))
+                return self._medya_basliklari(200, "video/mp2t")
+            hazir = kaynak.hazir_kaynak(f["url"], zorla)
+            if vod and hazir["vod_adresi"] and self._hls_vod(hazir):
+                return
+            if hazir["dogrudan"]:
+                return self._uzak_medya(f["url"], kaynak.BASLIKLAR, MIME["." + hazir["tur_kodu"]])
+            return self.akis_aktar(f, hazir)
+        except _BAGLANTI_KESILDI:
+            self.close_connection = True
+        except kaynak.BEKLENEN_HATALAR as e:
+            kayit_yaz(f"    !!! kaynak: {kaynak.anlasilir_hata(e)}\n")
+            return self.send_error(403 if isinstance(e, guvenlik.GuvenlikHatasi) else 502, "Kaynak hazirlanamadi")
+
+    def _hls_vod(self, hazir):
+        basliklar = hazir["girdiler"][0][1]
+        with guvenlik.guvenli_ac(hazir["vod_adresi"], basliklar) as cevap:
+            veri = medya_ag.sinirli_oku(cevap, medya_ag.MANIFEST_SINIRI)
+            adres = cevap.geturl()
+        if "#EXT-X-ENDLIST" not in (s.strip() for s in medya_ag.hls_satirlari(veri)):
+            return False
+        jeton, parcalar, yerel_adresler = secrets.token_urlsafe(18), [], {}
+
+        def yerellestir(url):
+            if url in yerel_adresler:
+                return yerel_adresler[url]
+            if len(parcalar) >= 4096:
+                raise kaynak.KaynakHatasi("HLS VOD parça sayısı sınırı aşıldı.")
+            uzanti = Path(urlparse(url).path).suffix.lower()
+            if uzanti not in (".ts", ".m4s", ".mp4", ".aac", ".vtt"):
+                uzanti = ".bin"
+            parcalar.append((url, uzanti))
+            yerel_adres = f"/hls/{jeton}/{len(parcalar) - 1}{uzanti}"
+            yerel_adresler[url] = yerel_adres
+            return yerel_adres
+
         try:
+            veri = medya_ag.hls_yaz(veri, adres, yerellestir, vod=True)
+        except kaynak.KaynakHatasi as e:
+            kayit_yaz(f"    ... {e} MPEG-TS kullanılacak.\n")
+            return False
+        _hls_oturumlari.koy(jeton, (self.client_address[0], parcalar, basliklar))
+        self._medya_basliklari(200, medya_ag.MIME_HLS,
+                              [("Content-Length", str(len(veri))), ("Cache-Control", "no-store")])
+        self.wfile.write(veri)
+        return True
+
+    def hls_parca(self, yol):
+        eslesme = re.fullmatch(r"/hls/([A-Za-z0-9_-]{24})/([0-9]{1,4})(\.[a-z0-9]+)", yol)
+        if not eslesme or self.command not in ("GET", "HEAD"):
+            return self.send_error(404)
+        oturum = _hls_oturumlari.al(eslesme[1])
+        i = int(eslesme[2])
+        if (not oturum or oturum[0] != self.client_address[0] or i >= len(oturum[1])
+                or oturum[1][i][1] != eslesme[3]):
+            return self.send_error(404)
+        _, parcalar, basliklar = oturum
+        adres, uzanti = parcalar[i]
+        try:
+            self._uzak_medya(adres, basliklar, MIME.get(uzanti, "application/octet-stream"))
+        except _BAGLANTI_KESILDI:
+            self.close_connection = True
+        except kaynak.BEKLENEN_HATALAR as e:
+            kayit_yaz(f"    !!! HLS parçası: {kaynak.anlasilir_hata(e)}\n")
+            self.send_error(403 if isinstance(e, guvenlik.GuvenlikHatasi) else 502)
+
+    def akis_aktar(self, f, hazir):
+        """NSPlayer için uzunluğu bilinmeyen MPEG-TS akışı."""
+        anahtar = (self.client_address[0], f["url"])
+        with kaynak.akis_oturumu(anahtar, hazir) as (surec, ozet):
+            kayit_yaz(f"    ... ffmpeg: {ozet}\n")
             ilk = kaynak.ilk_veriyi_bekle(surec)
             if not ilk:
-                kayit_yaz(f"    !!! ffmpeg {time.time() - baslangic:.0f} sn icinde veri uretmedi\n")
                 return self.send_error(502, "ffmpeg veri uretmedi")
-            kayit_yaz(f"    ... ilk veri {time.time() - baslangic:.1f} sn\n")
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp2t")
-            self.send_header("Connection", "close")
-            self.end_headers()
             self.close_connection = True
-            self.wfile.write(ilk)
-            while True:
-                veri = surec.stdout.read(kaynak.PARCA)
-                if not veri:
-                    break
-                self.wfile.write(veri)
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
-            pass  # TV akışı kapattı
-        finally:
-            kaynak.akis_bitir(f["url"], surec)
+            self.connection.settimeout(25)
+            self._medya_basliklari(200, "video/mp2t", [("Connection", "close")])
+            try:
+                self.wfile.write(ilk)
+                while veri := surec.stdout.read(kaynak.PARCA):
+                    self.wfile.write(veri)
+            except (ConnectionError, TimeoutError):
+                pass
 
 
 class Sunucu(ThreadingHTTPServer):
@@ -587,7 +618,9 @@ def main():
     print(f"  https sertif. : {SSL_KAYNAGI}")
     arac = kaynak.araclar()
     print(f"  ffmpeg        : {'var' if arac['ffmpeg'] else 'YOK (HLS/DASH/sayfa calismaz)'}")
-    print(f"  yt-dlp        : {arac['yt-dlp'] or 'YOK (sayfa linkleri calismaz)'}")
+    print(f"  yt-dlp        : {arac['yt-dlp'] or 'yok'}")
+    if AYAR["playwright"]:
+        print(f"  Playwright    : {'var' if arac['playwright'] else 'kurulu degil'}")
     if SIFRE in ("1234", "") or len(SIFRE) < 6:
         print("  [!] Sifre zayif. ayarlar.json'da degistirip TV'deki Xtream girisini guncelleyin.")
     print("=" * 52)

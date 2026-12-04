@@ -4,8 +4,8 @@ Bilgisayarı, eski Smart TV'lerdeki **Xtream** uygulaması için küçük ve haf
 - `Videos\Filmler` klasöründeki videolar,
 - panelden ya da `linkler.txt`'den eklenen internet bağlantıları (MP4, HLS, DASH ve video içeren web sayfaları)
 
-televizyonda "Filmler" ve canlı kanal olarak görünür. Framework, veritabanı ya da Docker yoktur; sadece
-Python standart kütüphanesi, FFmpeg ve yt-dlp.
+televizyonda "Filmler" ve canlı kanal olarak görünür. Framework, veritabanı ya da Docker yoktur.
+Python standart kütüphanesi, FFmpeg, yt-dlp ve isteğe bağlı Chromium kullanır.
 
 ## Klasör yapısı
 Sunucu varsayılan olarak kendi klasörünün bir üstündeki `Filmler` klasörünü tarar:
@@ -19,7 +19,9 @@ Videos\
 | Dosya | Görevi |
 |---|---|
 | `server.py` | HTTP sunucusu, Xtream API'si, yerel dosya sunumu, doğrudan link proxy'si |
-| `kaynak.py` | Kaynak katmanı: tür tespiti, yt-dlp ile sayfa çözme, ffprobe ile kodek analizi, ffmpeg ile TS'e paketleme |
+| `kaynak.py` | Kaynak tespiti, panel ve oynatma için ortak karar, FFprobe analizi ve FFmpeg süreçleri |
+| `sayfa_cozucu.py` | HTML5, açık metadata, yt-dlp ve isteğe bağlı Playwright |
+| `medya_ag.py` | HLS/DASH manifestleri ve FFmpeg için denetimli ağ aktarımı |
 | `panel.py` | Link paneli (`/ekle`): ekle, test et, düzenle, sil |
 | `guvenlik.py` | Ayarlar, yerel ağ kısıtı, URL/SSRF kontrolü, log maskeleme, CSRF |
 | `ayarlar.json` | Kişisel ayarlar (ilk çalıştırmada oluşur, depoya girmez). Örnek: `ayarlar.ornek.json` |
@@ -32,7 +34,16 @@ Videos\
 - `py -m pip install -U certifi "yt-dlp[default]"`
 - FFmpeg: `winget install --id Gyan.FFmpeg -e` (normal, yönetici olmayan PowerShell'de)
 
-Başlangıç ekranı hangi araçların bulunduğunu gösterir.
+Başlangıç ekranı hangi araçların bulunduğunu gösterir. Uzak medya analizi için hem FFmpeg hem FFprobe PATH üzerinde olmalıdır.
+
+Dinamik sayfaları da çözmek için sunucuyu çalıştıracağınız Python ortamında Chromium'u kurun:
+
+```powershell
+py -m pip install -U playwright
+py -m playwright install chromium
+```
+
+`ayarlar.json` içinde `"playwright": true` ayarlayıp sunucuyu yeniden başlatın. Tarayıcı, daha hafif çözücüler adres bulamadığında açılır. Çözümleme başına geçici tarayıcı oturumu kullanılır ve iş bitince kapatılır.
 
 ## Kullanım
 1. `baslat.bat` ile başlat. İlk açılışta güvenlik duvarına **Özel ağ** izni ver.
@@ -45,58 +56,58 @@ Başlangıç ekranı hangi araçların bulunduğunu gösterir.
 | `kullanici`, `sifre` | `eyup`, `1234` | Xtream ve panel girişi. **Şifreyi değiştirin**, ardından TV'deki Xtream girişini güncelleyin |
 | `port`, `yedek_port` | `80`, `8000` | 80 doluysa yedek port kullanılır |
 | `film_klasoru` | boş | Boşsa `..\Filmler` |
-| `maks_yukseklik` | `1080` | HLS/DASH/sayfa için en yüksek çözünürlük. Ağ zayıfsa `720` |
+| `maks_yukseklik` | `1080` | Uzak kaynaklar için üst sınır. `720` seçildiğinde daha yüksek video 720p'ye küçültülür |
+| `playwright` | `false` | HTML ve yt-dlp ile çözülemeyen dinamik sayfalarda Chromium kullanır |
+| `hls_vod_sarma` | `false` | Uyumlu sonlu HLS kaynaklarını Filmler listesinde `.m3u8` olarak sunar |
 | `yerel_ag_kaynaklari` | `false` | Linkler ev ağındaki cihazlara (NAS vb.) gidebilsin mi |
 | `izinli_istemci_aglari` | özel IP aralıkları | Sunucuya bağlanabilecek cihazlar |
 
 Ayar değişikliği için sunucuyu yeniden başlatın.
 
 ## Link paneli
-Telefonda sunucu adresini aç (ör. `http://192.168.1.4`), panel açılır. Giriş bilgileri Xtream ile aynıdır.
 
-- **Ekle**: adresi yapıştır; ad ve tür isteğe bağlı. Eklenen link arka planda otomatik test edilir.
-- **Test sonucu**: tür, video (kodek, profil, çözünürlük), ses, süre ve TV'de nasıl oynatılacağı.
-  - 🟢 Doğrudan oynar, dönüşüm yok, ileri/geri sarma var
-  - 🟡 ffmpeg ile oynar (kopya ya da dönüşüm); sarma yok
-  - 🔴 Oynatılamaz: sebep anlaşılır bir mesajla yazılır (404, 403, DRM, desteklenmeyen sayfa…)
-- **Tür otomatik kaydedilir**: test, adresin göründüğünden farklı bir tür olduğunu bulursa (uzantısız HLS,
-  TV'nin oynatamadığı kodekle `.mp4`, `.mkv` gibi) bunu `linkler.txt`'ye 3. alan olarak yazar (panelde "sabit").
-- **Düzenle / Sil / Test et** her linkte. Testler arka planda koşar (en fazla 2 aynı anda); sunucu ve sayfa beklemez.
+Telefondan veya bilgisayardan sunucu adresini açın (ör. `http://192.168.1.4`). Giriş bilgileri Xtream ile aynıdır.
 
-## Tür tespiti ve oynatma
-Tespit uzantıya bağlı değildir: kaynağın ilk birkaç KB'ı okunur (`Content-Type` + dosya imzası:
-MP4 `ftyp`, TS senkron baytı, `#EXTM3U`, `<MPD`, Matroska, AVI, FLV, HTML), ardından ffprobe ile kodekler incelenir.
+- Video sayfasını, doğrudan MP4 bağlantısını veya HLS/DASH manifest adresini ekleyin. Ad ve tür isteğe bağlıdır. Aynı adresler `linkler.txt` üzerinden `Ad | https://…` biçiminde de eklenebilir.
+- Panel; türü, kodekleri, süreyi ve sunucunun seçtiği aktarım yolunu gösterir. Oynatma ve sarma TV uygulamasına ve kaynağın erişilebilirliğine bağlıdır.
+- Otomatik analiz sonucu `auto:dogrudan`, `auto:akis`, `auto:sayfa` veya `auto:hls` olarak saklanır. Bu bilgi liste ve HEAD yanıtlarına yardımcı olur. Oynatma güncel analize dayanır. Eski satırlardaki `dogrudan`, `akis` ve `sayfa` değerleri manuel seçim olarak okunur.
+- Her link için Düzenle, Sil ve Test et kullanılabilir. Sunucu aynı anda en fazla iki panel analizi çalıştırır.
 
-| Mod | Ne zaman | Nasıl iletilir |
-|---|---|---|
-| `dogrudan` | MP4/TS + H.264 + AAC stereo | Olduğu gibi proxy; **sarma çalışır**, CPU ~0 |
-| `akis` | HLS, DASH ya da TV'ye uymayan dosya (HEVC, MKV, 5.1 ses…) | ffmpeg ile MPEG-TS; H.264/AAC **kopyalanır** (CPU %1-3), değilse dönüştürülür |
-| `sayfa` | Video içeren web sayfası | yt-dlp sitenin sunduğu yayın bilgisini okur, sonra `akis` |
+## Kaynak çözümleme ve oynatma
 
-- Diske hiçbir şey yazılmaz; video indirilmeden, akarken oynar.
-- `maks_yukseklik` üstü varyantlar seçilmez; dönüşümde küçültülür.
-- `akis`/`sayfa` modunda **ileri/geri sarma yoktur** (TV'ye uzunluğu bilinmeyen akış gider).
-- Kaynak 45 sn içinde veri vermezse ffmpeg kapatılır; ağ okumaları 15 sn'de zaman aşımına uğrar.
-- TV bağlantıyı kapatınca, aynı yayın yeniden istenince ve sunucu kapanınca ffmpeg süreçleri sonlandırılır.
-- HEAD isteklerinde kaynağa gidilmez, ffmpeg başlatılmaz.
+Sunucu HTTP içerik türü ve dosya imzasıyla uzantısız MP4, HLS ve DASH kaynaklarını tanır. FFprobe kapsayıcıyı ve kodekleri inceler. Panel ve oynatma aynı planı kullanır.
 
-### Sınırlar
-- **DRM'li ve erişim korumalı kaynaklar aktarılmaz.**
-- **Blob URL'leri** tarayıcı sekmesinin içindeki bellek nesneleridir; aktarılamaz. Arkasındaki yayın, sayfanın
-  sunduğu bilgiden yt-dlp ile bulunabiliyorsa `sayfa` modu çalışır. Bulunamıyorsa video yalnızca tarayıcıda
-  oynayacak şekilde sunulmuştur; bu durumda en düşük maliyetli yol bilgisayarı TV'ye **HDMI** ile bağlamaktır.
-- Sayfanın ağ trafiğini izleyip yayın adresini yakalayan bir tarayıcı (Playwright vb.) çözümleyicisi bilinçli olarak
-  eklenmemiştir. yt-dlp'nin desteklemediği izinli bir kaynak için, o kaynağın belgelenmiş API'sini kullanan
-  küçük bir çözümleyici `kaynak.py`'ye eklenebilir.
+| Yol | Davranış |
+|---|---|
+| Uyumlu MP4 ve MPEG-TS dosyası | H.264 ve AAC ile doğrudan aktarım. GET isteğinin Range başlığı kaynağa iletilir ve kaynak desteklerse `206` döner. Çok kanallı AAC, mevcut doğrudan oynatma yolunda korunur |
+| HLS, DASH ve dönüşüm gereken video | FFmpeg, varsayılan olarak düşük kaynak tüketimli MPEG-TS akışı üretir. Uyumlu H.264 ve AAC stereo kopyalanır. Gerekirse H.264 ve AAC stereo dönüşümü uygulanır |
+| Web sayfası | Belgelenmiş sağlayıcı API'si varsa ilgili çözücü, ardından HTML5/metadata, yt-dlp ve etkinse Playwright denenir. Açık medya adresi mevcut FFmpeg akışına aktarılır |
 
-## Güvenlik
-- Sunucu yalnızca `izinli_istemci_aglari`'ndaki cihazlara hizmet verir; panel ve Xtream aynı şifreyle korunur.
-- Panel formları CSRF jetonu ve Origin/Referer kontrolü ister.
-- **SSRF**: Linkler (ve yönlendirmelerin her adımı) bilgisayarın kendisine, loopback/link-local adreslere ve
-  varsayılan olarak ev ağına gidemez. ffmpeg/ffprobe yalnızca ağ protokollerini kullanabilir (yerel dosya okuyamaz).
-  Not: HLS/DASH listelerinin içindeki parça adresleri ffmpeg tarafından açılır; bunlar tek tek denetlenmez.
-- Loglarda şifre, `token`/`sig`/`X-Amz-*` gibi imzalı bağlantı parametreleri ve `/movie/<k>/<şifre>/` yolları maskelenir.
-- Bağlantı şifrelenmemiş HTTP'dir; yalnızca ev ağında kullanın.
+Yerel dosyalarda da tek bayt aralığı, açık uçlu aralık ve sondan aralık desteklenir. Bozuk ya da çoklu aralık başlıkları normal tam yanıt alabilir. Geçerli ancak karşılanamayan istek `416` döner. Doğrudan uzak dosya için HEAD, kaynağa HEAD olarak gider. Akış ve HLS VOD için HEAD, FFmpeg başlatmadan beklenen içerik türünü döndürür.
+
+### Sayfalar, belgelenmiş API'ler ve Blob
+
+HTML çözücüsü `<video src>`, `<video><source>`, açık Open Graph video alanları ve JSON-LD `VideoObject.contentUrl` adreslerini okur. Belgelenmiş, anonim sağlayıcı API'leri için `kaynak.SAGLAYICI_COZUCULERI` sözlüğüne alan adı ve bir fonksiyon eklenebilir. Fonksiyon `guvenlik.guvenli_ac` üzerinden belgelenmiş uç noktayı çağırır ve açık medya URL'lerini döndürür. Sunucu adayları yeniden doğrular.
+
+Playwright, JavaScript'in oluşturduğu HTML5 video öğelerini ve ilgili sayfanın sunduğu MP4, WebM, HLS veya DASH yanıtlarını değerlendirir. Blob, tarayıcı oturumuna bağlıdır. Örneğin sayfa herkese açık bir MP4'ü indirip Blob oluşturuyorsa sunucu MP4'ün HTTP adresini oynatır. Chromium her aramada sınırlı süre, istek ve veri bütçesiyle çalışır. Tarayıcı profili ve oturum çerezleri aktarılmaz. DRM, anahtarlı HLS ve oturum gerektiren kaynaklar bu akışın dışındadır. [Blob nesne adresleri](https://developer.mozilla.org/en-US/docs/Web/API/URL/createObjectURL_static) · [Playwright ağ belgeleri](https://playwright.dev/python/docs/network)
+
+Yalnız tarayıcıdaki `MediaSource` oturumunda bulunan, açık bir medya adresi olmayan video için sayfayı bilgisayarınızda açın ve izin varsa HDMI, Windows `Win+K` ile Miracast veya Chrome sekme aktarımını kullanın. Miracast ve Google Cast, uyumlu TV ya da adaptör ister. Chrome'da sekme aktarımını seçmek sesi de hedefe verebilir. Xtream üzerinden sürekli ekran ve ses kodlama, açık bir yakalama oturumu ve ayrı cihaz doğrulaması gerektirir. [Windows ekran yansıtma](https://support.microsoft.com/en-us/windows/hardware/display-graphics/screen-mirroring-and-projecting-to-your-pc-or-wireless-display) · [Chrome sekme aktarımı](https://support.google.com/chrome/answer/3228332)
+
+### HLS VOD sarma
+
+`"hls_vod_sarma": true` ayarlayın, sunucuyu yeniden başlatın ve filmi panelde Otomatik türüyle test edin. Uyumlu sonlu kaynak Filmler listesinde `.m3u8` olarak görünür. Sonlu medya listesi `#EXT-X-ENDLIST` ile belirlenir. Uygun ana listede seçilen varyant çözünürlük sınırına uymalı ve sesini aynı medya listesinde taşımalıdır. Video H.264, ses varsa AAC stereo olmalıdır.
+
+Sunucu oynatma listesini kendi segment adresleriyle sunar. İstemci ileri veya geri sararken gereken segmenti doğrudan ister. `EXT-X-BYTERANGE` için aynı medya nesnesi aynı yerel adresi korur ve HTTP Range kaynağa iletilir. İstemci ilk segmentten başlayabilir. Segmentler diske yazılmaz. Diskte sarmalı tek video dosyası hazırlamak tam bir dosya ve indeks üreteceği için başlangıcı geciktirir ve ek alan ister. [HLS standardı](https://www.rfc-editor.org/rfc/rfc8216.html) · [HTTP Range](https://www.rfc-editor.org/rfc/rfc9110.html#name-range-requests)
+
+Canlı HLS ve dönüşüm gereken kaynaklar MPEG-TS kullanır. Xtream'in Canlı bölümündeki MPEG-TS yolu kullanılmaya devam eder. Next Star ve NSPlayer/9.0'ın fiziksel cihazda HLS VOD sarma desteği ayrıca doğrulanmalıdır. Bu cihazda eski MPEG-TS davranışını kullanmak için ayarı kapalı bırakabilirsiniz.
+
+## Güvenlik ve kaynak sınırları
+
+- Sunucu yalnızca `izinli_istemci_aglari` içindeki cihazlara hizmet verir. Panel Basic Auth, form jetonu ve varsa Origin/Referer denetimi kullanır.
+- Uzak bağlantılar, yönlendirmeler ve HLS/DASH alt kaynakları aynı çıkış denetiminden geçer. DNS yanıtındaki bütün adresler kontrol edilir ve bağlantı denetlenen IP'ye kurulur. HTTPS sertifikası orijinal sunucu adıyla doğrulanır. Özel LAN kaynakları yalnız `yerel_ag_kaynaklari` açıkken erişilebilir. Loopback ve link-local her zaman kapalıdır. Playwright ve yt-dlp herkese açık adreslerle çalışır.
+- FFmpeg ve FFprobe, süreç içindeki loopback aktarıcısı üzerinden yalnız izinli medya biçimlerine erişir. HLS/DASH alt adresleri aktarıcıya yönlendirilir. Şifreli manifestler ve karmaşık dış referans profilleri hata verir. HLS VOD segment adresleri istemci IP'sine bağlı kısa süreli oturumla sunulur.
+- Geçici bağlantı ve belirli HTTP hatalarında GET/HEAD isteği bir kez daha denenir. Okuma zaman aşımı, FFprobe için 30 sn süreç sınırı ve FFmpeg ilk verisi için 45 sn sınır uygulanır. Aynı istemci aynı yayını yeniden açarsa önceki FFmpeg süreci sonlandırılır. Hata kaydı yalnız stderr'in son 8 KiB'ından üretilir. Analiz ve oturum önbellekleri süre ve kapasiteyle sınırlandırılır.
+- Bağlantı şifrelenmemiş HTTP'dir. Ev ağında kullanın. İstek günlüklerinde giriş bilgileri ve bilinen imza parametreleri maskelenir.
 
 ## TV uyumluluğu (Next, oynatıcı: NSPlayer/9.0), denenerek doğrulandı
 - ✅ MP4 (H.264 + AAC), HTTP Range ile
@@ -119,5 +130,15 @@ Panel test sonucu çoğu sorunun sebebini doğrudan gösterir.
 - `Geçersiz form` (403): panel sayfasını yenileyip tekrar deneyin
 - TV bağlanamıyor: aynı ağ, Windows ağ profili **Özel**, güvenlik duvarı izni
 - IP değişti: modemden bilgisayara sabit IP (DHCP rezervasyonu) ver
-- Kaynağa bağlantı kurulamazsa sunucu 3 kez dener (`baglanti denemesi n/3`). Yönlendirilen kaynaklarda son adres
-  10 dk önbellekte tutulur, böylece her sarma tek bağlantıyla yapılır.
+- Dinamik sayfa çözülemiyorsa `playwright` ayarını ve Chromium kurulumunu kontrol edin.
+- Eski TV `.m3u8` oynatmazsa `hls_vod_sarma` ayarı kapalıyken aynı bağlantıyı MPEG-TS olarak açın.
+
+## Testler
+
+```powershell
+py -m unittest discover -s tests -v
+$env:XTREAM_ACIK_VIDEO = "1"
+py -m unittest discover -s tests -v
+```
+
+FFmpeg ve FFprobe varsa entegrasyon testleri kontrollü bir HTTP kaynağında MP4, HLS ve DASH üretir. Chromium kurulumu, dinamik HTML5 ve Blob testini etkinleştirir. `XTREAM_ACIK_VIDEO=1` ayrıca MDN'nin herkese açık CC0 `flower.mp4` örneğini uzak MP4 Range, Chromium Blob çözümleme ve HLS VOD segmenti için kullanır. Test kaynakları geçici dizinlerde tutulur. [MDN video örneği](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/video)

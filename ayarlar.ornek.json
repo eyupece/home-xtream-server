@@ -5,6 +5,8 @@
   "yedek_port": 8000,
   "film_klasoru": "",
   "maks_yukseklik": 1080,
+  "playwright": false,
+  "hls_vod_sarma": false,
   "yerel_ag_kaynaklari": false,
   "izinli_istemci_aglari": [
     "127.0.0.0/8",
