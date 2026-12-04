@@ -1,33 +1,46 @@
 """
 Link paneli
 -----------
-Telefondan linkler.txt'yi yönetmek için küçük bir web sayfası: /ekle
+Telefondan / bilgisayardan linkler.txt'yi yönetmek için küçük bir web sayfası.
 
-  GET  /ekle            liste + ekleme formu
-  POST /ekle            yeni link ekler        (ad, adres, mod)
-  POST /ekle/sil        link siler             (h = satırın özeti)
+  GET  /ekle                  liste + ekleme formu (test sonuçlarıyla)
+  POST /ekle                  link ekler, arka planda otomatik test başlatır
+  GET  /ekle/duzenle?h=...    düzenleme formu
+  POST /ekle/duzenle          linki günceller, yeniden test eder
+  POST /ekle/sil              link siler
+  POST /ekle/test             testi yeniden çalıştırır
+  GET  /ekle/durum            test durumları (JSON, sayfa yoklar)
 
-Erişim, Xtream ile aynı kullanıcı adı ve şifreyle (HTTP Basic Auth) korunur.
-Dışarıdan hiçbir kaynak (CSS, JS, font) yüklenmez.
+- Erişim: Xtream kullanıcı adı/şifresiyle HTTP Basic Auth
+- Tüm POST'lar CSRF jetonu ve Origin/Referer kontrolü ister
+- Testler arka plan thread'lerinde koşar (en fazla 2 aynı anda); HTTP sunucusu beklemez
+- Test, türü kesinleştirirse ve tür elle seçilmemişse linkler.txt'ye 3. alan olarak yazar
+  (uzantısız HLS adresi gibi durumlarda TV listesinde doğru biçim görünsün diye)
 """
 
 import base64
 import hashlib
 import html
+import json
 import os
 import threading
+import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
+import guvenlik
 import kaynak
 
 _ayar = {}
 _kilit = threading.Lock()
+_test_sinir = threading.Semaphore(2)
+_testler = {}            # (adres, zorla) -> rapor
+_testler_kilit = threading.Lock()
 
 MOD_ETIKET = {
-    "dogrudan": "Doğrudan (sarma var)",
-    "akis": "HLS / DASH akışı",
-    "sayfa": "Web sayfası (yt-dlp)",
+    "dogrudan": "Doğrudan dosya",
+    "akis": "ffmpeg akışı",
+    "sayfa": "Web sayfası",
 }
 DOSYA_BASLIGI = (
     "# Her satır:  Görünecek ad | adres            (isteğe bağlı 3. alan: dogrudan / akis / sayfa)\n"
@@ -59,19 +72,27 @@ def _satirlari_yaz(satirlar):
     os.replace(gecici, dosya)
 
 
+def _satir_coz(satir):
+    s = satir.strip()
+    if not s or s.startswith("#") or "|" not in s:
+        return None
+    alanlar = [x.strip() for x in s.split("|")]
+    if len(alanlar) < 2 or not alanlar[1].lower().startswith(("http://", "https://")):
+        return None
+    zorla = alanlar[2].lower() if len(alanlar) > 2 else ""
+    return {"ad": alanlar[0], "adres": alanlar[1], "zorla": zorla,
+            "mod": kaynak.mod_belirle(alanlar[1], zorla), "ozet": _ozet(satir)}
+
+
 def linkleri_listele():
-    sonuc = []
-    for satir in _satirlari_oku():
-        s = satir.strip()
-        if not s or s.startswith("#") or "|" not in s:
-            continue
-        alanlar = [x.strip() for x in s.split("|")]
-        if len(alanlar) < 2 or not alanlar[1].lower().startswith(("http://", "https://")):
-            continue
-        zorla = alanlar[2] if len(alanlar) > 2 else ""
-        sonuc.append({"ad": alanlar[0], "adres": alanlar[1], "zorla": zorla,
-                      "mod": kaynak.mod_belirle(alanlar[1], zorla), "ozet": _ozet(satir)})
-    return sonuc
+    return [l for l in map(_satir_coz, _satirlari_oku()) if l]
+
+
+def _liste_surumu():
+    try:
+        return str(_ayar["dosya"].stat().st_mtime_ns)
+    except OSError:
+        return "0"
 
 
 def _varsayilan_ad(adres):
@@ -80,41 +101,104 @@ def _varsayilan_ad(adres):
     return (ad or urlparse(adres).netloc)[:60]
 
 
-def link_ekle(ad, adres, mod):
-    """Doğrulayıp linkler.txt'nin sonuna ekler. Hata varsa açıklama döndürür."""
+def _girdi_dogrula(ad, adres, mod):
     adres = (adres or "").strip()
     ad = " ".join((ad or "").split())
     mod = (mod or "").strip().lower()
-    if not adres.lower().startswith(("http://", "https://")):
-        return "Adres http:// veya https:// ile başlamalı."
-    if any(c in adres for c in "| \t\r\n"):
-        return "Adres boşluk veya | karakteri içeremez."
-    if len(adres) > 2000:
-        return "Adres çok uzun."
+    hata = guvenlik.url_bicim_hatasi(adres)
+    if hata:
+        return None, hata
     if "|" in ad:
-        return "Ad | karakteri içeremez."
+        return None, "Ad | karakteri içeremez."
     if mod and mod not in kaynak.MODLAR:
-        return "Geçersiz mod."
-    ad = ad[:80] or _varsayilan_ad(adres)
-    satir = f"{ad} | {adres}" + (f" | {mod}" if mod else "")
+        return None, "Geçersiz tür."
+    return (ad[:80] or _varsayilan_ad(adres), adres, mod), None
+
+
+def _satir(ad, adres, mod):
+    return f"{ad} | {adres}" + (f" | {mod}" if mod else "")
+
+
+def link_ekle(ad, adres, mod):
+    """Doğrulayıp linkler.txt'nin sonuna ekler. (hata, eklenen) döndürür."""
+    deger, hata = _girdi_dogrula(ad, adres, mod)
+    if hata:
+        return hata, None
+    ad, adres, mod = deger
     with _kilit:
-        if any(l["adres"] == adres and l["zorla"].lower() == mod for l in linkleri_listele()):
-            return "Bu link zaten listede."
+        if any(l["adres"] == adres and l["zorla"] == mod for l in linkleri_listele()):
+            return "Bu link zaten listede.", None
         satirlar = _satirlari_oku() or DOSYA_BASLIGI.rstrip("\n").splitlines()
-        satirlar.append(satir)
+        satirlar.append(_satir(ad, adres, mod))
         _satirlari_yaz(satirlar)
-    return None
+    return None, (adres, mod)
+
+
+def link_guncelle(ozet, ad, adres, mod):
+    deger, hata = _girdi_dogrula(ad, adres, mod)
+    if hata:
+        return hata, None
+    ad, adres, mod = deger
+    with _kilit:
+        satirlar = _satirlari_oku()
+        for i, s in enumerate(satirlar):
+            if _satir_coz(s) and _ozet(s) == ozet:
+                if any(l["adres"] == adres and l["zorla"] == mod and l["ozet"] != ozet
+                       for l in linkleri_listele()):
+                    return "Bu link zaten listede.", None
+                satirlar[i] = _satir(ad, adres, mod)
+                _satirlari_yaz(satirlar)
+                return None, (adres, mod)
+    return "Link bulunamadı (başka biri değiştirmiş olabilir).", None
 
 
 def link_sil(ozet):
     with _kilit:
         satirlar = _satirlari_oku()
-        kalan = [s for s in satirlar
-                 if s.strip().startswith("#") or not s.strip() or _ozet(s) != ozet]
+        kalan = [s for s in satirlar if not (_satir_coz(s) and _ozet(s) == ozet)]
         if len(kalan) == len(satirlar):
             return "Link bulunamadı (başka biri değiştirmiş olabilir)."
         _satirlari_yaz(kalan)
     return None
+
+
+def _turu_kaydet(adres, onerilen):
+    """Test türü kesinleştirdiyse ve tür elle seçilmemişse 3. alanı yazar."""
+    with _kilit:
+        satirlar = _satirlari_oku()
+        for i, s in enumerate(satirlar):
+            l = _satir_coz(s)
+            if l and l["adres"] == adres and not l["zorla"] and l["mod"] != onerilen:
+                satirlar[i] = _satir(l["ad"], adres, onerilen)
+                _satirlari_yaz(satirlar)
+                return True
+    return False
+
+
+# ---------------------------------------------------------------- arka plan testleri
+def test_baslat(adres, zorla):
+    anahtar = (adres, zorla)
+    with _testler_kilit:
+        if _testler.get(anahtar, {}).get("durum") == "calisiyor":
+            return
+        _testler[anahtar] = {"durum": "calisiyor", "baslangic": time.time()}
+
+    def _calistir():
+        with _test_sinir:
+            rapor = kaynak.kaynak_incele(adres, zorla)
+        with _testler_kilit:
+            _testler[anahtar] = rapor
+        if rapor.get("durum") == "tamam" and not zorla:
+            if _turu_kaydet(adres, rapor["onerilen_mod"]):
+                with _testler_kilit:  # satır artık 3. alanla kayıtlı
+                    _testler[(adres, rapor["onerilen_mod"])] = rapor
+
+    threading.Thread(target=_calistir, daemon=True).start()
+
+
+def _rapor(l):
+    with _testler_kilit:
+        return _testler.get((l["adres"], l["zorla"]))
 
 
 # ---------------------------------------------------------------- HTTP
@@ -129,12 +213,16 @@ def yetkili_mi(handler):
     return k == _ayar["kullanici"] and s == _ayar["sifre"]
 
 
-def _gonder(handler, kod, govde, ek_basliklar=()):
+def _gonder(handler, kod, govde, tur="text/html; charset=utf-8", ek_basliklar=()):
     veri = govde.encode("utf-8")
     handler.send_response(kod)
-    handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("Content-Type", tur)
     handler.send_header("Content-Length", str(len(veri)))
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Content-Security-Policy",
+                        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                        "connect-src 'self'; form-action 'self'; frame-ancestors 'none'")
     for k, v in ek_basliklar:
         handler.send_header(k, v)
     handler.end_headers()
@@ -143,7 +231,6 @@ def _gonder(handler, kod, govde, ek_basliklar=()):
 
 
 def _yonlendir(handler, mesaj="", hata=False):
-    from urllib.parse import quote
     hedef = "/ekle" + (f"?{'hata' if hata else 'mesaj'}={quote(mesaj)}" if mesaj else "")
     handler.send_response(303)
     handler.send_header("Location", hedef)
@@ -151,78 +238,195 @@ def _yonlendir(handler, mesaj="", hata=False):
     handler.end_headers()
 
 
+YOLLAR = ("/ekle", "/ekle/sil", "/ekle/test", "/ekle/duzenle", "/ekle/durum")
+
+
 def isle(handler, yol, p):
     """server.py'den çağrılır. Bu modülün yolu değilse False döner."""
-    if yol not in ("/ekle", "/ekle/sil"):
+    if yol not in YOLLAR:
         return False
     if not yetkili_mi(handler):
         _gonder(handler, 401, "<h1>Giriş gerekli</h1>",
-                [("WWW-Authenticate", 'Basic realm="Ev Xtream", charset="UTF-8"')])
+                ek_basliklar=[("WWW-Authenticate", 'Basic realm="Ev Xtream", charset="UTF-8"')])
         return True
+
     if handler.command == "POST":
+        if not guvenlik.csrf_gecerli(p("jeton"), handler.headers.get("Origin"),
+                                     handler.headers.get("Referer"), handler.headers.get("Host", "")):
+            _gonder(handler, 403, "<h1>Geçersiz form</h1><p>Sayfayı yenileyip tekrar deneyin.</p>")
+            return True
         if yol == "/ekle":
-            hata = link_ekle(p("ad"), p("adres"), p("mod"))
-            _yonlendir(handler, hata or "Eklendi. TV'de listeye tekrar girince görünür.", hata=bool(hata))
-        else:
+            hata, eklenen = link_ekle(p("ad"), p("adres"), p("mod"))
+            if eklenen:
+                test_baslat(*eklenen)
+            _yonlendir(handler, hata or "Eklendi, test ediliyor. TV'de listeye tekrar girince görünür.",
+                       hata=bool(hata))
+        elif yol == "/ekle/duzenle":
+            hata, yeni = link_guncelle(p("h"), p("ad"), p("adres"), p("mod"))
+            if yeni:
+                test_baslat(*yeni)
+            _yonlendir(handler, hata or "Güncellendi, yeniden test ediliyor.", hata=bool(hata))
+        elif yol == "/ekle/sil":
             hata = link_sil(p("h"))
             _yonlendir(handler, hata or "Silindi.", hata=bool(hata))
+        elif yol == "/ekle/test":
+            l = next((x for x in linkleri_listele() if x["ozet"] == p("h")), None)
+            if l:
+                test_baslat(l["adres"], l["zorla"])
+            _yonlendir(handler, "Test başlatıldı." if l else "Link bulunamadı.", hata=not l)
+        else:
+            _yonlendir(handler)
         return True
-    if yol == "/ekle/sil":
+
+    if yol == "/ekle/durum":
+        durum = {l["ozet"]: {"calisiyor": (_rapor(l) or {}).get("durum") == "calisiyor",
+                             "html": _rapor_html(_rapor(l))}
+                 for l in linkleri_listele()}
+        _gonder(handler, 200, json.dumps({"surum": _liste_surumu(), "linkler": durum}, ensure_ascii=False),
+                tur="application/json; charset=utf-8")
+    elif yol == "/ekle/duzenle":
+        l = next((x for x in linkleri_listele() if x["ozet"] == p("h")), None)
+        if not l:
+            _yonlendir(handler, "Link bulunamadı.", hata=True)
+        else:
+            _gonder(handler, 200, _duzenle_sayfasi(l))
+    elif yol in ("/ekle/sil", "/ekle/test"):
         _yonlendir(handler)
-        return True
-    _gonder(handler, 200, _sayfa(p("mesaj"), p("hata"), p("adres")))
+    else:
+        _gonder(handler, 200, _sayfa(p("mesaj"), p("hata"), p("adres")))
     return True
 
 
 # ---------------------------------------------------------------- sayfa
 _CSS = """
 *{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-background:#11151c;color:#e8ecf2}main{max-width:640px;margin:0 auto;padding:16px}
+background:#11151c;color:#e8ecf2}main{max-width:680px;margin:0 auto;padding:16px}
 h1{font-size:1.3rem;margin:8px 0 16px}h2{font-size:1.05rem;margin:28px 0 10px;color:#aab4c3}
-form.ekle{display:grid;gap:10px;background:#1a202b;padding:14px;border-radius:12px}
+a{color:#93c5fd}form.kutu{display:grid;gap:10px;background:#1a202b;padding:14px;border-radius:12px}
 label{font-size:.85rem;color:#aab4c3}input,select{width:100%;padding:12px;border-radius:8px;
 border:1px solid #2c3544;background:#0f131a;color:inherit;font-size:16px}
 button{padding:12px 14px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:16px;font-weight:600}
-button.sil{background:transparent;color:#f87171;border:1px solid #4b2a2a;padding:8px 12px;font-size:14px}
+.dugmeler{display:flex;gap:6px;flex-wrap:wrap}.dugmeler form{margin:0}
+.k{background:transparent;border:1px solid #2c3544;color:#c7d2e3;padding:7px 11px;font-size:14px;font-weight:500}
+.k.sil{color:#f87171;border-color:#4b2a2a}a.k{display:inline-block;border-radius:8px;text-decoration:none}
 .bilgi,.hata{padding:10px 12px;border-radius:8px;margin-bottom:14px}.bilgi{background:#12301f;color:#86efac}
-.hata{background:#3a1717;color:#fca5a5}ul{list-style:none;padding:0;margin:0;display:grid;gap:8px}
-li{background:#1a202b;border-radius:10px;padding:10px 12px;display:flex;gap:10px;align-items:center}
-li .m{flex:1;min-width:0}li .ad{font-weight:600}li .adr{font-size:.8rem;color:#8b96a8;
-overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.etiket{font-size:.72rem;padding:2px 8px;
-border-radius:99px;background:#263042;color:#c7d2e3;display:inline-block;margin-top:4px}
-.not{font-size:.8rem;color:#8b96a8;margin-top:22px}
+.hata{background:#3a1717;color:#fca5a5}ul{list-style:none;padding:0;margin:0;display:grid;gap:10px}
+li{background:#1a202b;border-radius:10px;padding:12px}li .ad{font-weight:600}
+li .adr{font-size:.8rem;color:#8b96a8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:2px 0 6px}
+.etiket{font-size:.72rem;padding:2px 8px;border-radius:99px;background:#263042;color:#c7d2e3;display:inline-block}
+.rapor{font-size:.85rem;margin:8px 0;padding:8px 10px;border-radius:8px;background:#141a23}
+.rapor.ok{border-left:3px solid #22c55e}.rapor.uyari{border-left:3px solid #eab308}
+.rapor.kotu{border-left:3px solid #ef4444}.rapor.bekle{border-left:3px solid #64748b;color:#94a3b8}
+.rapor b{color:#e8ecf2}.not{font-size:.8rem;color:#8b96a8;margin-top:22px}
 """
+
+
+def _sure_metni(sn):
+    if not sn:
+        return ""
+    sn = int(sn)
+    return f"{sn // 3600}:{sn % 3600 // 60:02d}:{sn % 60:02d}" if sn >= 3600 else f"{sn // 60}:{sn % 60:02d}"
+
+
+def _rapor_html(r):
+    e = html.escape
+    if not r:
+        return '<div class="rapor bekle">Henüz test edilmedi.</div>'
+    if r.get("durum") == "calisiyor":
+        return '<div class="rapor bekle">⏳ Test ediliyor…</div>'
+    if r.get("durum") == "hata":
+        return f'<div class="rapor kotu">✗ <b>Oynatılamaz.</b> {e(r.get("hata", ""))} <small>({r.get("sure")} sn)</small></div>'
+    sinif = "uyari" if r.get("donusum") else "ok"
+    satirlar = [f"✓ <b>{e(r.get('tur', ''))}</b>",
+                f"Video: {e(r.get('video', ''))} · Ses: {e(r.get('ses', ''))}"
+                + (f" · Süre: {_sure_metni(r.get('sure_sn'))}" if r.get("sure_sn") else ""),
+                e(r.get("islem", ""))]
+    satirlar += [f"⚠ {e(n)}" for n in r.get("notlar", [])]
+    return f'<div class="rapor {sinif}">' + "<br>".join(satirlar) + f' <small>({r.get("sure")} sn)</small></div>'
+
+
+def _gizli(h=None):
+    return (f'<input type="hidden" name="jeton" value="{guvenlik.csrf_jetonu()}">'
+            + (f'<input type="hidden" name="h" value="{h}">' if h else ""))
+
+
+def _mod_secimi(secili=""):
+    secenekler = [("", "Otomatik algıla"), ("dogrudan", "Doğrudan dosya (MP4/TS)"),
+                  ("akis", "Akış (HLS/DASH, ffmpeg)"), ("sayfa", "Web sayfası (yt-dlp)")]
+    return ('<select id="mod" name="mod">' + "".join(
+        f'<option value="{d}"{" selected" if d == secili else ""}>{a}</option>' for d, a in secenekler)
+        + "</select>")
+
+
+_JS = """
+<script>
+(function(){
+  var surum=document.body.dataset.surum;
+  function bos(){return [].every.call(document.querySelectorAll('form.kutu input[type=url],form.kutu input[name=ad]'),
+    function(i){return !i.value})}
+  function yokla(){
+    fetch('/ekle/durum',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(d){
+      if(d.surum!==surum&&bos()){location.replace('/ekle');return}
+      var devam=false;
+      Object.keys(d.linkler).forEach(function(h){
+        var el=document.getElementById('r-'+h); if(el) el.innerHTML=d.linkler[h].html;
+        if(d.linkler[h].calisiyor) devam=true;
+      });
+      if(devam) setTimeout(yokla,2000);
+    }).catch(function(){setTimeout(yokla,5000)});
+  }
+  if(document.querySelector('.rapor.bekle')) setTimeout(yokla,1500);
+})();
+</script>"""
 
 
 def _sayfa(mesaj="", hata="", on_adres=""):
     e = html.escape
     linkler = linkleri_listele()
+    for l in linkler:  # sunucu yeniden başladıysa sonuçlar bellekten gitmiştir: arka planda yenile
+        if _rapor(l) is None:
+            test_baslat(l["adres"], l["zorla"])
     ogeler = "".join(
-        f'<li><div class="m"><div class="ad">{e(l["ad"])}</div>'
-        f'<div class="adr">{e(l["adres"])}</div>'
-        f'<span class="etiket">{e(MOD_ETIKET.get(l["mod"], l["mod"]))}'
-        f'{" (elle)" if l["zorla"] else ""}</span></div>'
+        f'<li><div class="ad">{e(l["ad"])}</div><div class="adr">{e(l["adres"])}</div>'
+        f'<span class="etiket">{e(MOD_ETIKET.get(l["mod"], l["mod"]))}{" · sabit" if l["zorla"] else ""}</span>'
+        f'<div id="r-{l["ozet"]}">{_rapor_html(_rapor(l))}</div>'
+        f'<div class="dugmeler">'
+        f'<form method="post" action="/ekle/test">{_gizli(l["ozet"])}<button class="k">Test et</button></form>'
+        f'<a class="k" href="/ekle/duzenle?h={l["ozet"]}">Düzenle</a>'
         f'<form method="post" action="/ekle/sil" onsubmit="return confirm(\'Silinsin mi?\')">'
-        f'<input type="hidden" name="h" value="{l["ozet"]}"><button class="sil">Sil</button></form></li>'
+        f'{_gizli(l["ozet"])}<button class="k sil">Sil</button></form></div></li>'
         for l in reversed(linkler)
     ) or "<li>Henüz link yok.</li>"
     kutu = (f'<div class="hata">{e(hata)}</div>' if hata else "") + \
            (f'<div class="bilgi">{e(mesaj)}</div>' if mesaj else "")
     return f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Link ekle · Ev Xtream</title>
-<style>{_CSS}</style></head><body><main>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Linkler · Ev Xtream</title>
+<style>{_CSS}</style></head><body data-surum="{_liste_surumu()}"><main>
 <h1>Ev Xtream · Linkler</h1>{kutu}
-<form class="ekle" method="post" action="/ekle">
-<label for="adres">Video adresi (MP4, HLS, DASH ya da video içeren sayfa)</label>
+<form class="kutu" method="post" action="/ekle">{_gizli()}
+<label for="adres">Video adresi: MP4, HLS, DASH ya da video içeren sayfa</label>
 <input id="adres" name="adres" type="url" required placeholder="https://..." value="{e(on_adres)}" autocomplete="off">
 <label for="ad">TV'de görünecek ad (boş bırakılabilir)</label>
 <input id="ad" name="ad" maxlength="80" placeholder="ör. Belgesel">
-<label for="mod">Tür</label>
-<select id="mod" name="mod"><option value="">Otomatik algıla</option>
-<option value="dogrudan">Doğrudan dosya</option><option value="akis">HLS / DASH akışı</option>
-<option value="sayfa">Web sayfası</option></select>
-<button>Ekle</button></form>
+<label for="mod">Tür</label>{_mod_secimi()}
+<button>Ekle ve test et</button></form>
 <h2>Listedekiler ({len(linkler)})</h2><ul>{ogeler}</ul>
 <p class="not">Yeni linkler TV'de Xtream → <b>Linkler</b> kategorisinde, listeye tekrar girince görünür.
-Sunucuyu yeniden başlatmak gerekmez.</p>
-</main></body></html>"""
+Yeşil: doğrudan oynar (sarma var). Sarı: ffmpeg ile oynar. Kırmızı: oynatılamaz.</p>
+</main>{_JS}</body></html>"""
+
+
+def _duzenle_sayfasi(l):
+    e = html.escape
+    return f"""<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Düzenle · Ev Xtream</title>
+<style>{_CSS}</style></head><body><main>
+<h1>Linki düzenle</h1>
+<form class="kutu" method="post" action="/ekle/duzenle">{_gizli(l["ozet"])}
+<label for="adres">Video adresi</label>
+<input id="adres" name="adres" type="url" required value="{e(l["adres"])}" autocomplete="off">
+<label for="ad">TV'de görünecek ad</label>
+<input id="ad" name="ad" maxlength="80" value="{e(l["ad"])}">
+<label for="mod">Tür ("Otomatik" seçilirse test sonucu kaydedilir)</label>{_mod_secimi(l["zorla"])}
+<button>Kaydet ve test et</button></form>
+<p><a href="/ekle">← Listeye dön</a></p></main></body></html>"""

@@ -1,0 +1,18 @@
+{
+  "kullanici": "eyup",
+  "sifre": "buraya-guclu-bir-sifre",
+  "port": 80,
+  "yedek_port": 8000,
+  "film_klasoru": "",
+  "maks_yukseklik": 1080,
+  "yerel_ag_kaynaklari": false,
+  "izinli_istemci_aglari": [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fe80::/10",
+    "fc00::/7"
+  ]
+}
