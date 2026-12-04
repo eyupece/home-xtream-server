@@ -58,6 +58,11 @@ LINK_KATEGORI = "Linkler"
 
 SSL_KAYNAGI = guvenlik.SSL_KAYNAGI
 _hls_oturumlari = kaynak._Onbellek(6 * 3600, 16)
+# Doğrudan proxy: yönlendirmenin son adresi (archive.org gibi). Her sarma (Range isteği) yeni bir
+# bağlantı demek; son adresi hatırlamak, sarma başına bağlantı sayısını ikiden bire indirir.
+_yonlendirmeler = kaynak._Onbellek(600, 256)
+DOGRUDAN_ZAMAN_ASIMI = 12   # saniye, deneme başına
+DOGRUDAN_DENEME = 3         # kopan bağlantılarda (TV'de archive.org ile görüldü) yeniden deneme
 _BAGLANTI_KESILDI = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
 
 
@@ -462,8 +467,22 @@ class Handler(BaseHTTPRequestHandler):
             for baslik in ("Range", "If-Range"):
                 if self.headers.get(baslik):
                     basliklar[baslik] = self.headers[baslik]
+        metod = "HEAD" if self.command == "HEAD" else "GET"
+        hedef = _yonlendirmeler.al(adres) or adres
         try:
-            cevap = guvenlik.guvenli_ac(adres, basliklar, metod="HEAD" if self.command == "HEAD" else "GET")
+            try:
+                cevap = guvenlik.guvenli_ac(hedef, basliklar, DOGRUDAN_ZAMAN_ASIMI, metod=metod,
+                                            deneme=DOGRUDAN_DENEME)
+            except (urllib.error.HTTPError, OSError, http.client.HTTPException) as e:
+                if hedef == adres:
+                    raise
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+                _yonlendirmeler.sil(adres)  # önbellekteki son adres eskimiş: özgün adresle dene
+                cevap = guvenlik.guvenli_ac(adres, basliklar, DOGRUDAN_ZAMAN_ASIMI, metod=metod,
+                                            deneme=DOGRUDAN_DENEME)
+            if cevap.geturl() != adres:
+                _yonlendirmeler.koy(adres, cevap.geturl())
         except urllib.error.HTTPError as e:
             with e:
                 if e.code == 416:
