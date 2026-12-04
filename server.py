@@ -19,6 +19,7 @@ import time
 import urllib.request
 
 import kaynak
+import panel
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -68,6 +69,7 @@ def kayit_yaz(metin):
 
 
 kaynak.kayit_baglan(kayit_yaz)
+panel.ayarla(LINK_DOSYASI, KULLANICI, SIFRE)
 
 
 def yerel_ip():
@@ -157,7 +159,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def istek_kaydet(self, govde=""):
         """Gelen isteği tüm başlıklarıyla dosyaya yazar (hata ayıklama için)."""
-        basliklar = "".join(f"    {k}: {v}\n" for k, v in self.headers.items())
+        basliklar = "".join(f"    {k}: {'***' if k.lower() == 'authorization' else v}\n"
+                            for k, v in self.headers.items())
         kayit_yaz(f"\n>>> {datetime.now():%H:%M:%S} {self.client_address[0]} "
                   f"{self.command} {self.path}\n{basliklar}"
                   + (f"    [govde] {govde}\n" if govde else ""))
@@ -213,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
         p = lambda ad: (q.get(ad) or [""])[0]
         yol = url.path.rstrip("/") or "/"
 
+        if panel.isle(self, yol, p):
+            return
         if yol in ("/player_api.php", "/panel_api.php"):
             return self.player_api(p)
         if yol == "/get.php":
@@ -225,7 +230,12 @@ class Handler(BaseHTTPRequestHandler):
         if yol in ("/test-akis", "/test-akis.ts"):
             return self.test_akis()
         if yol == "/":
-            return self.metin_gonder("Ev Xtream sunucusu calisiyor.\n")
+            # Telefondan sadece IP'yi açmak panele götürsün
+            self.send_response(302)
+            self.send_header("Location", "/ekle")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_error(404)
 
     # ---------- Xtream API ----------
@@ -572,6 +582,7 @@ def main():
     print(f"  Sifre         : {SIFRE}")
     print(f"  Film klasoru  : {FILM_KLASORU}")
     print(f"  Bulunan film  : {len(filmler)}")
+    print(f"  Link paneli   : {adres}/ekle  (telefondan)")
     print(f"  https sertif. : {SSL_KAYNAGI}")
     arac = kaynak.araclar()
     print(f"  ffmpeg        : {'var' if arac['ffmpeg'] else 'YOK (HLS/DASH/sayfa calismaz)'}")
