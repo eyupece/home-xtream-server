@@ -18,6 +18,7 @@ Videos\
 | Dosya | Görevi |
 |---|---|
 | `server.py` | Xtream API'si, yerel dosya sunumu, doğrudan link proxy'si |
+| `panel.py` | Telefondan link ekleme/silme sayfası (`/ekle`) |
 | `kaynak.py` | Kaynak katmanı: link türünü belirleme, yt-dlp ile sayfa çözme, ffmpeg ile TS'e paketleme |
 | `linkler.txt` | İnternet bağlantıları |
 | `baslat.bat` | Çift tıklayıp başlatmak için |
@@ -34,6 +35,14 @@ Başlangıç ekranı hangi araçların bulunduğunu gösterir.
 1. `baslat.bat` ile başlat. İlk açılışta güvenlik duvarına **Özel ağ** izni ver.
 2. TV'de Gereçler → Xtream: sunucu `192.168.1.4` (pencerede yazan), kullanıcı `eyup`, şifre `1234`.
 3. Filmleri `Videos\Filmler`'e koy. `linkler.ornek.txt` dosyasını `linkler.txt` adıyla kopyalayıp linklerini ekle (yeniden başlatma gerekmez).
+
+## Telefondan link ekleme
+Telefonun tarayıcısında sunucu adresini aç (ör. `http://192.168.1.4`), panel açılır.
+Giriş bilgileri Xtream ile aynıdır. Buradan link eklenip silinebilir, tür otomatik algılanır
+ya da elle seçilir. Panel `linkler.txt`'yi düzenler; dosyayı elle düzenlemek de hâlâ mümkün.
+
+Not: Bağlantı şifrelenmemiş HTTP'dir ve yalnızca ev ağı içindir. `istekler.log`'da
+`Authorization` başlığı maskelenir.
 
 ## linkler.txt
 ```
@@ -65,6 +74,7 @@ Mod genelde otomatik belirlenir; gerekirse 3. alanla zorlanabilir:
 - `/player_api.php`: giriş, VOD ve canlı kategoriler/listeler
 - `/movie/<k>/<s>/<id>.<uzantı>`, `/live/<k>/<s>/<id>.<uzantı>`: oynatma
 - `/get.php`: M3U listesi
+- `/ekle`: link paneli (HTTP Basic Auth). `/` buraya yönlenir
 - `/test-akis.ts`: TS uyumluluk testi (uzunluksuz akış)
 
 ## Sorun giderme
