@@ -146,9 +146,18 @@ def hls_sonlu(adres, basliklar, yukseklik):
                 continue
             coz = re.search(r"(?:[:,])RESOLUTION=\d+x(\d+)", satir)
             h = int(coz[1]) if coz else 0
-            uygun = bool(0 < h <= yukseklik and not re.search(r"(?:[:,])(?:AUDIO|VIDEO|SUBTITLES)=", satir))
+            kodekler = re.search(r'(?:[:,])CODECS="([^"]*)"', satir)
+            kodekler = kodekler[1].lower() if kodekler else ""
+            # Yalnız ses taşıyan varyant (ör. sadece "mp4a.40.2") video için uygun değildir.
+            video_var = not kodekler or bool(re.search(r"\b(?:avc|hvc|hev|vp0?9|av01|mp4v)", kodekler))
+            # Eski ana listeler RESOLUTION yazmayabilir. Çözünürlük bilinmiyorsa varyant elenmez;
+            # gerçek çözünürlük sonraki ffprobe analizinde (plan_cikar) denetlenir.
+            boyut_uygun = h <= yukseklik if h else True
+            uygun = bool(video_var and boyut_uygun
+                         and not re.search(r"(?:[:,])(?:AUDIO|VIDEO|SUBTITLES)=", satir))
             bant = re.search(r"(?:[:,])BANDWIDTH=(\d+)", satir)
-            varyantlar.append((uygun, h <= yukseklik, h, int(bant[1]) if bant else 0, sonraki))
+            # Sıralama: uygunluk, bilinen çözünürlük, bant genişliği
+            varyantlar.append((uygun, video_var, h, int(bant[1]) if bant else 0, sonraki))
         if not varyantlar:
             return None
         uygun, _, _, _, secilen = max(varyantlar)

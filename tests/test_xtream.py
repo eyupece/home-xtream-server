@@ -297,6 +297,12 @@ class EntegrasyonTesti(unittest.TestCase):
                     veri = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n/engelli-yonlendirme.ts\n#EXT-X-ENDLIST\n"
                     veri = veri.replace(b"engelli-yonlendirme.ts", b"engelli-yonlendirme?u=.ts")
                     tur = "application/octet-stream"
+                elif yol == "/hls-master-eski":
+                    # Eski Apple örnekleri gibi: RESOLUTION yok, yalnız ses içeren varyant en yüksek bantta
+                    veri = (b'#EXTM3U\n'
+                            b'#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=400000,CODECS="mp4a.40.2, avc1.4d401e"\n/manifest\n'
+                            b'#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=900000,CODECS="mp4a.40.2"\n/sadece-ses\n')
+                    tur = "application/octet-stream"
                 elif yol in ("/live", "/hls-master"):
                     veri = ((cls.dizin / "vod.m3u8").read_bytes().replace(b"#EXT-X-ENDLIST", b"")
                             if yol == "/live" else
@@ -453,6 +459,16 @@ class EntegrasyonTesti(unittest.TestCase):
         parca = parcalar[0]
         kod, h, veri = self._istek(parca, baslik={"Range": "bytes=100-199"})
         self.assertEqual((kod, veri), (206, (self.dizin / "bayt.ts").read_bytes()[100:200]))
+
+    def test_hls_cozunurluk_yazmayan_ana_liste(self):
+        sonuc = medya_ag.hls_sonlu(self.orijin + "/hls-master-eski", kaynak.BASLIKLAR, 1080)
+        self.assertEqual(sonuc, (self.orijin + "/manifest", True))
+        self.kaynaklar.enter_context(patch.dict(guvenlik.AYAR, hls_vod_sarma=True))
+        hazir = kaynak.hazir_kaynak(self.orijin + "/hls-master-eski")
+        self.assertEqual(hazir["vod_adresi"], self.orijin + "/manifest")
+        # 360p fixture: 240p sınırında ffprobe denetimi VOD yolunu reddeder, TS akışı kalır
+        self.kaynaklar.enter_context(patch.dict(guvenlik.AYAR, maks_yukseklik=240))
+        self.assertIsNone(kaynak.hazir_kaynak(self.orijin + "/hls-master-eski", yenile=True)["vod_adresi"])
 
     def test_hls_canli_ayri(self):
         guvenlik.AYAR["hls_vod_sarma"] = True
