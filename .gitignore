@@ -1,0 +1,7 @@
+# Çalışma sırasında oluşan dosyalar
+istekler.log
+__pycache__/
+*.pyc
+
+# Kişisel link listesi (örnek: linkler.ornek.txt)
+linkler.txt
