@@ -197,7 +197,7 @@ def _parca_boyutu(adres, basliklar):
 
 def ts_parcalari(adres, basliklar):
     """Sonlu bir HLS medya listesindeki MPEG-TS parçalarını, TV'ye tek ve boyutu belli bir TS
-    dosyası olarak sunmak için çıkarır. Dönüş: [(adres, kaynak_ofseti, uzunluk), ...]
+    dosyası olarak sunmak için çıkarır. Dönüş: [(adres, kaynak_ofseti, uzunluk, sure_sn), ...]
     Uygun değilse (fMP4, kesinti, şifre, TS olmayan parça) None döner; çağıran FFmpeg akışına düşer."""
     with guvenlik.guvenli_ac(adres, basliklar) as cevap:
         adres = cevap.geturl()
@@ -208,9 +208,14 @@ def ts_parcalari(adres, basliklar):
     if any(s.startswith(("#EXT-X-MAP", "#EXT-X-DISCONTINUITY:", "#EXT-X-GAP"))
            or s == "#EXT-X-DISCONTINUITY" for s in satirlar):
         return None  # fMP4 başlangıç parçası veya zaman damgası kesintisi: uç uca eklenemez
-    parcalar, aralik, son_bitis = [], None, {}
+    parcalar, aralik, son_bitis, sure = [], None, {}, 0.0
     for satir in satirlar:
-        if satir.startswith("#EXT-X-BYTERANGE:"):
+        if satir.startswith("#EXTINF:"):
+            try:
+                sure = float(satir.partition(":")[2].split(",")[0])
+            except ValueError:
+                sure = 0.0
+        elif satir.startswith("#EXT-X-BYTERANGE:"):
             uzunluk, _, ofset = satir.partition(":")[2].partition("@")
             aralik = (int(uzunluk), int(ofset) if ofset else None)
         elif satir and not satir.startswith("#"):
@@ -219,16 +224,16 @@ def ts_parcalari(adres, basliklar):
                 uzunluk, ofset = aralik
                 ofset = son_bitis.get(parca, 0) if ofset is None else ofset
                 son_bitis[parca] = ofset + uzunluk
-                parcalar.append([parca, ofset, uzunluk])
+                parcalar.append([parca, ofset, uzunluk, sure])
             else:
-                parcalar.append([parca, 0, None])
-            aralik = None
+                parcalar.append([parca, 0, None, sure])
+            aralik, sure = None, 0.0
             if len(parcalar) > TS_PARCA_SINIRI:
                 return None
     if not parcalar:
         return None
     # İlk parça gerçekten MPEG-TS mi? (fMP4/AAC parçaları uç uca eklenemez)
-    ilk, ofset, _ = parcalar[0]
+    ilk, ofset = parcalar[0][0], parcalar[0][1]
     with guvenlik.guvenli_ac(ilk, {**basliklar, "Range": f"bytes={ofset}-{ofset + 563}"}) as cevap:
         bas = cevap.read(564 if cevap.status == 206 else ofset + 564)[-564:]
     if not _ts_mi(bas):

@@ -248,7 +248,7 @@ def _yonlendir(handler, mesaj="", hata=False):
     handler.end_headers()
 
 
-YOLLAR = ("/ekle", "/ekle/sil", "/ekle/test", "/ekle/duzenle", "/ekle/durum")
+YOLLAR = ("/ekle", "/ekle/sil", "/ekle/test", "/ekle/duzenle", "/ekle/durum", "/ekle/baslangic")
 
 
 def isle(handler, yol, p):
@@ -279,6 +279,22 @@ def isle(handler, yol, p):
         elif yol == "/ekle/sil":
             hata = link_sil(p("h"))
             _yonlendir(handler, hata or "Silindi.", hata=bool(hata))
+        elif yol == "/ekle/baslangic":
+            l = next((x for x in linkleri_listele() if x["ozet"] == p("h")), None)
+            try:
+                saniye = kaynak.sure_coz(p("baslangic"))
+                sure = (_rapor(l) or {}).get("sure_sn") if l else None
+                if sure and saniye >= sure:
+                    raise ValueError(f"Başlangıç videonun süresinden ({_sure_metni(sure)}) uzun.")
+            except ValueError as e:
+                _yonlendir(handler, str(e), hata=True)
+                return True
+            if not l:
+                _yonlendir(handler, "Link bulunamadı.", hata=True)
+                return True
+            kaynak.baslangic_ayarla(l["adres"], saniye)
+            _yonlendir(handler, f"{l['ad']}: TV'de açınca {_sure_metni(saniye)}'dan başlayacak." if saniye
+                       else f"{l['ad']}: başlangıç sıfırlandı.")
         elif yol == "/ekle/test":
             l = next((x for x in linkleri_listele() if x["ozet"] == p("h")), None)
             if l:
@@ -290,7 +306,7 @@ def isle(handler, yol, p):
 
     if yol == "/ekle/durum":
         durum = {l["ozet"]: {"calisiyor": (_rapor(l) or {}).get("durum") == "calisiyor",
-                             "html": _rapor_html(_rapor(l))}
+                             "html": _rapor_html(_rapor(l)), "baslangic": _baslangic_html(l)}
                  for l in linkleri_listele()}
         _gonder(handler, 200, json.dumps({"surum": _liste_surumu(), "linkler": durum}, ensure_ascii=False),
                 tur="application/json; charset=utf-8")
@@ -300,7 +316,7 @@ def isle(handler, yol, p):
             _yonlendir(handler, "Link bulunamadı.", hata=True)
         else:
             _gonder(handler, 200, _duzenle_sayfasi(l))
-    elif yol in ("/ekle/sil", "/ekle/test"):
+    elif yol in ("/ekle/sil", "/ekle/test", "/ekle/baslangic"):
         _yonlendir(handler)
     else:
         _gonder(handler, 200, _sayfa(p("mesaj"), p("hata"), p("adres")))
@@ -328,6 +344,9 @@ li .adr{font-size:.8rem;color:#8b96a8;overflow:hidden;text-overflow:ellipsis;whi
 .rapor.ok{border-left:3px solid #22c55e}.rapor.uyari{border-left:3px solid #eab308}
 .rapor.kotu{border-left:3px solid #ef4444}.rapor.bekle{border-left:3px solid #64748b;color:#94a3b8}
 .rapor b{color:#e8ecf2}.not{font-size:.8rem;color:#8b96a8;margin-top:22px}
+.baslangic{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 8px;font-size:.85rem}
+.baslangic form{display:flex;gap:6px;margin:0}.baslangic input{width:7.5em;padding:7px 9px;font-size:15px}
+.bas-aktif{color:#86efac;font-weight:600}.bas-pasif{color:#8b96a8}
 """
 
 
@@ -380,6 +399,8 @@ _JS = """
       var devam=false;
       Object.keys(d.linkler).forEach(function(h){
         var el=document.getElementById('r-'+h); if(el) el.innerHTML=d.linkler[h].html;
+        var b=document.getElementById('b-'+h);  // kullanıcı yazarken başlangıç alanına dokunma
+        if(b && !b.contains(document.activeElement)) b.innerHTML=d.linkler[h].baslangic;
         if(d.linkler[h].calisiyor) devam=true;
       });
       if(devam) setTimeout(yokla,2000);
@@ -388,6 +409,24 @@ _JS = """
   if(document.querySelector('.rapor.bekle')) setTimeout(yokla,1500);
 })();
 </script>"""
+
+
+def _baslangic_html(l):
+    """TV'nin sarmadığı akışlar (birleşik HLS, FFmpeg) için 'şuradan başlat' alanı."""
+    r = _rapor(l) or {}
+    if r.get("durum") != "tamam" or r.get("onerilen_mod") == "dogrudan":
+        return ""  # doğrudan MP4'te TV kendisi sarar
+    simdiki = kaynak.baslangic_al(l["adres"])
+    durum = (f'<span class="bas-aktif">▶ TV\'de {_sure_metni(simdiki)}\'dan başlar</span>' if simdiki
+             else '<span class="bas-pasif">Baştan başlar</span>')
+    sifirla = (f'<form method="post" action="/ekle/baslangic">{_gizli(l["ozet"])}'
+               f'<input type="hidden" name="baslangic" value="0"><button class="k">Sıfırla</button></form>'
+               if simdiki else "")
+    return (f'<div class="baslangic">{durum}'
+            f'<form method="post" action="/ekle/baslangic">{_gizli(l["ozet"])}'
+            f'<input name="baslangic" inputmode="numeric" placeholder="dk ya da dk:sn" maxlength="8" '
+            f'value="{_sure_metni(simdiki) if simdiki else ""}" aria-label="Başlangıç">'
+            f'<button class="k">Buradan başlat</button></form>{sifirla}</div>')
 
 
 def _sayfa(mesaj="", hata="", on_adres=""):
@@ -400,6 +439,7 @@ def _sayfa(mesaj="", hata="", on_adres=""):
         f'<li><div class="ad">{e(l["ad"])}</div><div class="adr">{e(l["adres"])}</div>'
         f'<span class="etiket">{e(MOD_ETIKET.get(l["mod"], l["mod"]))}{" · sabit" if l["zorla"] else ""}</span>'
         f'<div id="r-{l["ozet"]}">{_rapor_html(_rapor(l))}</div>'
+        f'<div id="b-{l["ozet"]}">{_baslangic_html(l)}</div>'
         f'<div class="dugmeler">'
         f'<form method="post" action="/ekle/test">{_gizli(l["ozet"])}<button class="k">Test et</button></form>'
         f'<a class="k" href="/ekle/duzenle?h={l["ozet"]}">Düzenle</a>'

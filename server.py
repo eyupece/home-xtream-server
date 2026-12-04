@@ -151,6 +151,18 @@ def linkleri_ekle(kategoriler, filmler):
         }
 
 
+def _baslangic_dilimi(parcalar, baslangic):
+    """Başlangıç saniyesini içeren parçadan itibaren listeyi döndürür. (dilim, ilk_parca_no)"""
+    if baslangic <= 0:
+        return parcalar, 0
+    gecen = 0.0
+    for i, parca in enumerate(parcalar):
+        if gecen + parca[3] > baslangic:
+            return parcalar[i:], i
+        gecen += parca[3]
+    return parcalar[-1:], len(parcalar) - 1  # süreden uzunsa son parça
+
+
 def _bayt_araligi(aralik, boyut):
     """Tek bayt aralığı. Bozuk/çoklu aralık yok sayılır, geçerli ama boş aralık 416 olur."""
     eslesme = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", (aralik or "").strip(), re.I)
@@ -515,6 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                 if vod and AYAR["hls_vod_sarma"] and (ozet is None or ozet["vod_adresi"]):
                     return self._medya_basliklari(200, medya_ag.MIME_HLS)
                 if film and ozet and not vod and (parcalar := kaynak._ts_onbellek.al(ozet.get("ts_birlesik") or "")):
+                    parcalar, _ = _baslangic_dilimi(parcalar, kaynak.baslangic_al(f["url"]))
                     return self._medya_basliklari(200, "video/mp2t", [
                         ("Content-Length", str(sum(p[2] for p in parcalar))), ("Accept-Ranges", "bytes")])
                 dogrudan = ozet["dogrudan"] if ozet else f["mod"] == "dogrudan"
@@ -548,8 +561,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if not parcalar:
             return False
+        baslangic = kaynak.baslangic_al(f["url"])
+        parcalar, ilk_no = _baslangic_dilimi(parcalar, baslangic)
+        if baslangic and self.headers.get("Range", "bytes=0-").startswith("bytes=0-"):
+            kayit_yaz(f"    ... baslangic {panel._sure_metni(baslangic)} -> parca {ilk_no + 1}\n")
         baslangiclar, toplam = [], 0
-        for _, _, uzunluk in parcalar:
+        for _, _, uzunluk, _ in parcalar:
             baslangiclar.append(toplam)
             toplam += uzunluk
         durum, bas, son = _bayt_araligi(self.headers.get("Range"), toplam)
@@ -577,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
     def _ts_parcalari_gonder(self, parcalar, baslangiclar, i, bas, son, istek_basliklari):
         konum = bas
         while konum <= son and i < len(parcalar):
-            adres, ofset, uzunluk = parcalar[i]
+            adres, ofset, uzunluk, _ = parcalar[i]
             parca_bas = konum - baslangiclar[i]
             parca_son = min(son - baslangiclar[i], uzunluk - 1)
             istenen = parca_son - parca_bas + 1
@@ -653,8 +670,9 @@ class Handler(BaseHTTPRequestHandler):
     def akis_aktar(self, f, hazir):
         """NSPlayer için uzunluğu bilinmeyen MPEG-TS akışı."""
         anahtar = (self.client_address[0], f["url"])
-        with kaynak.akis_oturumu(anahtar, hazir) as (surec, ozet):
-            kayit_yaz(f"    ... ffmpeg: {ozet}\n")
+        baslangic = kaynak.baslangic_al(f["url"])
+        with kaynak.akis_oturumu(anahtar, hazir, baslangic) as (surec, ozet):
+            kayit_yaz(f"    ... ffmpeg: {ozet}" + (f", baslangic {panel._sure_metni(baslangic)}" if baslangic else "") + "\n")
             ilk = kaynak.ilk_veriyi_bekle(surec)
             if not ilk:
                 return self.send_error(502, "ffmpeg veri uretmedi")
