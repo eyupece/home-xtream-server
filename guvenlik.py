@@ -204,10 +204,17 @@ def _tek_istek(adres, basliklar, zaman_asimi, metod, veri, yerel):
     try:
         bag.request(metod, yol, body=veri, headers={"Connection": "close", **basliklar})
         cevap = bag.getresponse()
-        cevap.url = adres
-        return cevap
-    finally:
+    except BaseException:
         bag.close()
+        raise
+    # bag.close() burada yanıtı da kapatır: sunucu "Connection: close"u yansıtmayıp bağlantıyı
+    # açık tutarsa (keep-alive) gövde okunamaz. Soketi bırak; yanıtın dosya nesnesi açık
+    # olduğu sürece soket yaşar, yanıt kapanınca gerçekten kapanır (http.client'in will_close yolu).
+    soket, bag.sock = bag.sock, None
+    if soket is not None:
+        soket.close()
+    cevap.url = adres
+    return cevap
 
 
 def guvenli_ac(adres, basliklar=None, zaman_asimi=8, *, metod="GET", veri=None, yerel=None, deneme=2):
