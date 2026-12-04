@@ -378,8 +378,11 @@ def kaynak_incele(adres, zorla=""):
 
         plan = plan_cikar(girdiler)
         v, a = plan["video"][1], plan["ses"][1] if plan["ses"] else None
+        # Doğrudan oynatmada AAC yeterli: 5.1 AAC'li MP4 TV'de doğrudan oynadı (sarma çalıştı);
+        # kanal sayısı yüzünden sarmayı kaybetmemek için yalnızca uyarı verilir.
+        ses_dogrudan = a is None or a.get("codec_name") == "aac"
         if onerilen is None:
-            onerilen = "dogrudan" if (tur in TV_KAPSAYICILARI and plan["video_kopya"] and plan["ses_kopya"]) else "akis"
+            onerilen = "dogrudan" if (tur in TV_KAPSAYICILARI and plan["video_kopya"] and ses_dogrudan) else "akis"
 
         rapor.update({
             "durum": "tamam", "onerilen_mod": onerilen,
@@ -393,11 +396,13 @@ def kaynak_incele(adres, zorla=""):
             parcalar = ["video kopyalanır" if plan["video_kopya"] else "video H.264'e dönüştürülür (CPU kullanır)",
                         "ses kopyalanır" if plan["ses_kopya"] else "ses AAC stereo'ya dönüştürülür"]
             rapor["islem"] = "ffmpeg: " + ", ".join(parcalar) + ". İleri/geri sarma yok."
-        rapor["donusum"] = not (plan["video_kopya"] and plan["ses_kopya"])
+        rapor["donusum"] = False if onerilen == "dogrudan" else not (plan["video_kopya"] and plan["ses_kopya"])
         rapor["oynatilabilir"] = True
         notlar = []
         if zorla and zorla != onerilen:
             notlar.append(f"Tür elle '{zorla}' seçilmiş; tespit edilen '{onerilen}'.")
+        if onerilen == "dogrudan" and a and (a.get("channels") or 2) > 2:
+            notlar.append(f"Ses {a.get('channels')} kanal: TV sesi vermezse türü 'Akış' seçin (stereoya çevrilir, sarma gider).")
         if (v.get("height") or 0) > maks_yukseklik():
             notlar.append(f"{maks_yukseklik()}p üstü; dönüşümde küçültülür.")
         rapor["notlar"] = notlar
