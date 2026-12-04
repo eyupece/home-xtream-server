@@ -6,7 +6,7 @@ linkler.txt'deki bir bağlantıyı televizyonun oynatabileceği bir akışa çev
 Modlar:
   dogrudan : TV'nin doğrudan oynattığı MP4/TS (H.264 + AAC) -> server.py'deki Range'li proxy
   akis     : HLS / DASH ya da TV'ye uymayan dosya -> ffmpeg ile MPEG-TS (kopya veya dönüşüm)
-  sayfa    : video içeren web sayfası -> yt-dlp gerçek adresi bulur, sonra 'akis' gibi
+  sayfa    : video içeren web sayfası -> HTML, yt-dlp veya Playwright medya adresini bulur, sonra MPEG-TS
 
 Tür tespiti uzantıya bağlı değildir: kaynak_incele() Content-Type, dosya imzası ve ffprobe
 ile türü, kodekleri ve TV'de oynayıp oynamayacağını belirler. Oynatma ve test aynı karar
@@ -18,6 +18,10 @@ H.264 Main/High (1080p'ye kadar), AAC stereo.
 DRM'li ya da erişim korumalı kaynaklar aşılmaya çalışılmaz; anlaşılır bir hata döner.
 """
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from importlib.util import find_spec
+import http.client
 import json
 import os
 import shutil
@@ -29,6 +33,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import guvenlik
+import medya_ag
+import sayfa_cozucu
 
 DOGRUDAN_UZANTILAR = {".mp4", ".m4v", ".mov", ".ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
 AKIS_UZANTILAR = {".m3u8", ".mpd"}
@@ -55,7 +61,7 @@ def kayit_baglan(fonksiyon):
 
 
 def maks_yukseklik():
-    return int(guvenlik.AYAR.get("maks_yukseklik") or 1080)
+    return min(1080, max(2, int(guvenlik.AYAR.get("maks_yukseklik") or 1080)))
 
 
 # ---------------------------------------------------------------- hızlı sınıflandırma
@@ -80,7 +86,8 @@ def araclar():
         ytdlp = yt_dlp.version.__version__
     except Exception:
         ytdlp = None
-    return {"ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe"), "yt-dlp": ytdlp}
+    return {"ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe"), "yt-dlp": ytdlp,
+            "playwright": find_spec("playwright") is not None}
 
 
 # ---------------------------------------------------------------- hata ve önbellek
@@ -93,6 +100,7 @@ def anlasilir_hata(e):
     if isinstance(e, guvenlik.GuvenlikHatasi):
         return f"Güvenlik: {e}"
     if isinstance(e, urllib.error.HTTPError):
+        e.close()
         return {401: "Kaynak giriş istiyor (401).",
                 403: "Kaynak erişime izin vermiyor (403).",
                 404: "Video bulunamadı, bağlantı ölü olabilir (404).",
@@ -106,166 +114,150 @@ def anlasilir_hata(e):
         return "Kaynak zamanında yanıt vermedi."
     if "Name or service not known" in metin or "getaddrinfo" in metin or "11001" in metin:
         return "Sunucu adı bulunamadı."
-    return metin[:300]
+    return guvenlik.maskele(metin)[:300]
 
 
 class _Onbellek:
-    def __init__(self, sure):
-        self.sure, self.veri, self.kilit = sure, {}, threading.Lock()
+    def __init__(self, sure, kapasite=128):
+        self.sure, self.kapasite = sure, kapasite
+        self.veri, self.kilit = OrderedDict(), threading.Lock()
+
+    def _temizle(self, simdi):
+        for k, (bitis, _) in list(self.veri.items()):
+            if bitis <= simdi:
+                del self.veri[k]
 
     def al(self, anahtar):
         with self.kilit:
-            kayit = self.veri.get(anahtar)
-            if kayit and time.time() - kayit[0] < self.sure:
-                return kayit[1]
+            self._temizle(time.monotonic())
+            if anahtar in self.veri:
+                self.veri.move_to_end(anahtar)
+                return self.veri[anahtar][1]
         return None
 
     def koy(self, anahtar, deger):
         with self.kilit:
-            self.veri[anahtar] = (time.time(), deger)
+            simdi = time.monotonic()
+            self._temizle(simdi)
+            self.veri[anahtar] = (simdi + self.sure, deger)
+            self.veri.move_to_end(anahtar)
+            while len(self.veri) > self.kapasite:
+                self.veri.popitem(last=False)
+
+    def sil(self, anahtar):
+        with self.kilit:
+            self.veri.pop(anahtar, None)
 
 
-_cozum_onbellek = _Onbellek(COZUM_ONBELLEK_SN)
+_hazir_onbellek = _Onbellek(COZUM_ONBELLEK_SN)
 _probe_onbellek = _Onbellek(PROBE_ONBELLEK_SN)
+BASLIKLAR = {"User-Agent": VARSAYILAN_UA}
+_BILINEN_MEDYA = {"mp4", "ts", "mkv", "avi", "flv", "hls", "dash"}
+_MEDYA_DEMUX = "mov,mpegts,matroska,webm,avi,flv,mpeg,asf,hls,dash,aac,mp3,ogg,flac,wav"
 
 
-# ---------------------------------------------------------------- içerik koklama
-def koklama(adres):
-    """İlk birkaç KB'a ve Content-Type'a bakarak kaynağın gerçek türünü bulur.
-    Dönüş: (tür, son_adres)  tür: mp4 | ts | mkv | avi | flv | hls | dash | html | bilinmiyor"""
-    basliklar = {"User-Agent": VARSAYILAN_UA, "Range": "bytes=0-4095", "Accept": "*/*"}
-    with guvenlik.guvenli_ac(adres, basliklar, zaman_asimi=15) as cevap:
-        ct = (cevap.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        bas = cevap.read(4096)
-        son_adres = cevap.geturl()
-    metin = bas[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
-
-    if metin.startswith(b"#extm3u") or ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl",
-                                               "audio/mpegurl", "audio/x-mpegurl"):
-        return "hls", son_adres
-    if b"<mpd" in metin or ct == "application/dash+xml":
-        return "dash", son_adres
-    if len(bas) >= 12 and bas[4:8] == b"ftyp":
-        return "mp4", son_adres
-    if len(bas) > 376 and bas[0] == 0x47 and bas[188] == 0x47 and bas[376] == 0x47:
-        return "ts", son_adres
-    if bas[:4] == b"\x1a\x45\xdf\xa3":
-        return "mkv", son_adres
-    if bas[:4] == b"RIFF" and bas[8:12] == b"AVI ":
-        return "avi", son_adres
-    if bas[:3] == b"FLV":
-        return "flv", son_adres
-    if metin.startswith((b"<!doctype html", b"<html")) or b"<html" in metin or ct in ("text/html", "application/xhtml+xml"):
-        return "html", son_adres
-    if ct in ("video/mp4", "video/quicktime"):
-        return "mp4", son_adres
-    if ct == "video/mp2t":
-        return "ts", son_adres
-    return "bilinmiyor", son_adres
+def koklama(adres, basliklar=None, *, yerel=None):
+    """İlk birkaç KB ve Content-Type ile uzantısız kaynakları ayırır."""
+    basliklar = {**(basliklar or BASLIKLAR), "Range": "bytes=0-4095", "Accept": "*/*"}
+    try:
+        cevap = guvenlik.guvenli_ac(adres, basliklar, yerel=yerel)
+    except urllib.error.HTTPError as e:
+        if e.code != 416:
+            raise
+        e.close()
+        basliklar.pop("Range")
+        cevap = guvenlik.guvenli_ac(adres, basliklar, yerel=yerel)
+    with cevap:
+        return medya_ag.tur_belirle(cevap.read(4096), cevap.headers.get("Content-Type")), cevap.geturl()
 
 
-# ---------------------------------------------------------------- sayfa çözümleme (yt-dlp)
+# Alan adına özel, belgelenmiş ve anonim API'ler. Çağrılabilirler guvenli_ac
+# kullanarak açık medya adreslerini bir liste halinde döndürür.
+SAGLAYICI_COZUCULERI = {}
+
+
+def _acik_medya(adresler):
+    for aday in adresler[:8]:
+        if guvenlik.url_bicim_hatasi(aday):
+            continue
+        try:
+            tur, _ = koklama(aday, yerel=False)
+        except urllib.error.HTTPError as e:
+            e.close()
+            continue
+        except (guvenlik.GuvenlikHatasi, OSError, http.client.HTTPException):
+            continue
+        if tur in _BILINEN_MEDYA:
+            return [(aday, BASLIKLAR)]
+    return None
+
+
 def sayfa_coz(adres):
-    """Web sayfasından oynatılabilir adres(ler)i ve gerekli HTTP başlıklarını bulur.
-    Dönüş: ([(url, basliklar), ...], açıklama)"""
-    onbellekte = _cozum_onbellek.al(adres)
-    if onbellekte:
-        return onbellekte
-    guvenlik.hedef_kontrol(adres)
     try:
-        import yt_dlp
-    except ImportError:
-        raise KaynakHatasi("yt-dlp kurulu değil: py -m pip install -U \"yt-dlp[default]\"")
-
-    h = maks_yukseklik()
-    secenekler = {
-        "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
-        "socket_timeout": 20,
-        # Önce TV'nin doğrudan oynattığı H.264'ü, sonra herhangi bir şeyi seç
-        "format": (f"b[vcodec^=avc1][height<={h}]/bv*[vcodec^=avc1][height<={h}]+ba"
-                   f"/b[height<={h}]/bv*[height<={h}]+ba/b"),
-    }
-    try:
-        with yt_dlp.YoutubeDL(secenekler) as ydl:
-            bilgi = ydl.extract_info(adres, download=False)
-    except Exception as e:
-        mesaj = str(e)
-        if "Unsupported URL" in mesaj:
-            raise KaynakHatasi("Bu sayfada desteklenen bir video bulunamadı.")
-        if "DRM" in mesaj:
-            raise KaynakHatasi("Video DRM korumalı; aktarılamaz.")
-        if "Sign in" in mesaj or "login" in mesaj.lower():
-            raise KaynakHatasi("Video giriş yapmayı gerektiriyor.")
-        raise KaynakHatasi("Sayfa çözülemedi: " + guvenlik.maskele(mesaj)[:250])
-    if bilgi.get("_type") == "playlist":
-        girdiler = [g for g in (bilgi.get("entries") or []) if g]
-        if not girdiler:
-            raise KaynakHatasi("Sayfada oynatılabilir video bulunamadı.")
-        bilgi = girdiler[0]
-    if bilgi.get("_has_drm") or any(f.get("has_drm") for f in bilgi.get("requested_formats") or []):
-        raise KaynakHatasi("Video DRM korumalı; aktarılamaz.")
-
-    parcalar = bilgi.get("requested_formats") or [bilgi]
-    sonuc = []
-    for p in parcalar:
-        if not p.get("url"):
-            raise KaynakHatasi("yt-dlp adres döndürmedi.")
-        guvenlik.hedef_kontrol(p["url"])
-        sonuc.append((p["url"], dict(p.get("http_headers") or bilgi.get("http_headers") or {})))
-    aciklama = f"{bilgi.get('extractor_key') or 'Genel'}: {(bilgi.get('title') or '')[:60]}"
-    _kayit(f"    ... yt-dlp: {aciklama} / format {bilgi.get('format_id')}\n")
-    _cozum_onbellek.koy(adres, (sonuc, aciklama))
-    return sonuc, aciklama
+        saglayici = SAGLAYICI_COZUCULERI.get(urlparse(adres).hostname)
+        if saglayici and (girdiler := _acik_medya(saglayici(adres))):
+            return girdiler, "Sağlayıcı API'si"
+        if girdiler := _acik_medya(sayfa_cozucu.html_coz(adres, BASLIKLAR)):
+            return girdiler, "HTML5 / video metadata"
+        if sonuc := sayfa_cozucu.ytdlp_coz(adres, maks_yukseklik()):
+            girdiler, aciklama = sonuc
+            for url, _ in girdiler:
+                guvenlik.hedef_kontrol(url, yerel=False)
+            return girdiler, aciklama
+        adaylar, blob = sayfa_cozucu.playwright_coz(adres, BASLIKLAR)
+        if girdiler := _acik_medya(adaylar):
+            return girdiler, "Playwright / Blob kaynağı" if blob else "Playwright / HTML5"
+        if blob:
+            raise KaynakHatasi("Tarayıcıdaki Blob için açık medya adresi bulunamadı. Ekran yansıtmayı kullanın.")
+    except sayfa_cozucu.CozumEngeli as e:
+        raise KaynakHatasi(str(e)) from e
+    if not guvenlik.AYAR["playwright"]:
+        raise KaynakHatasi("Açık medya adresi bulunamadı. Dinamik sayfalar için Playwright etkinleştirilebilir.")
+    raise KaynakHatasi("Sayfada açık medya adresi bulunamadı.")
 
 
-# ---------------------------------------------------------------- ffprobe
-def _baslik_argumanlari(basliklar):
-    if not basliklar:
-        return []
-    arg = []
-    ua = basliklar.get("User-Agent")
-    if ua:
-        arg += ["-user_agent", ua]
-    digerleri = "".join(f"{k}: {v}\r\n" for k, v in basliklar.items() if k.lower() != "user-agent")
-    if digerleri:
-        arg += ["-headers", digerleri]
+def _ag_argumanlari(tur=None):
+    arg = ["-protocol_whitelist", medya_ag.PROTOKOLLER, "-format_whitelist", _MEDYA_DEMUX,
+           "-rw_timeout", str(AG_ZAMAN_ASIMI_US)]
+    if tur in ("hls", "dash"):
+        arg += ["-f", tur]
     return arg
 
 
-def _ag_argumanlari(url):
-    arg = ["-protocol_whitelist", guvenlik.FFMPEG_PROTOKOLLERI]
-    if url.lower().startswith("http"):
-        arg += ["-rw_timeout", str(AG_ZAMAN_ASIMI_US)]
-    return arg
-
-
-def akislari_incele(url, basliklar):
+def akislari_incele(url, basliklar, tur=None, *, yenile=False):
     """ffprobe ile akışları ve kapsayıcıyı listeler (önbellekli)."""
-    onbellekte = _probe_onbellek.al(url)
-    if onbellekte is not None:
+    tur = tur if tur in ("hls", "dash") else None
+    anahtar = (url, tuple(sorted(basliklar.items())), tur)
+    onbellekte = _probe_onbellek.al(anahtar)
+    if not yenile and onbellekte is not None:
         return onbellekte
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         raise KaynakHatasi("ffprobe bulunamadı (FFmpeg kurulu mu?)")
-    komut = [ffprobe, "-v", "error", "-of", "json", "-show_streams", "-show_format",
-             "-analyzeduration", "5000000", "-probesize", "5000000",
-             *_ag_argumanlari(url), *_baslik_argumanlari(basliklar), url]
-    try:
-        cikti = subprocess.run(komut, capture_output=True, timeout=PROBE_ZAMAN_ASIMI,
-                               creationflags=_GIZLI_PENCERE)
-    except subprocess.TimeoutExpired:
-        raise KaynakHatasi("Kaynak zamanında yanıt vermedi.")
-    if cikti.returncode != 0:
-        hata = cikti.stderr.decode("utf-8", "ignore").strip()
-        for kod, aciklama in (("403", "Kaynak erişime izin vermiyor (403)."),
-                              ("404", "Video bulunamadı, bağlantı ölü olabilir (404)."),
-                              ("Invalid data", "Kaynak bir video değil ya da bozuk.")):
-            if kod in hata:
-                raise KaynakHatasi(aciklama)
-        raise KaynakHatasi("Kaynak okunamadı: " + guvenlik.maskele(hata)[-250:])
-    veri = json.loads(cikti.stdout or b"{}")
+    with medya_ag.ffmpeg_ag([(url, basliklar)]) as (adresler, ortam):
+        komut = [ffprobe, "-v", "error", "-of", "json",
+                 "-show_entries", ("stream=index,codec_type,codec_name,pix_fmt,profile,width,height,"
+                                   "bit_rate,channels:stream_disposition=attached_pic:format=format_name,duration"),
+                 "-analyzeduration", "5000000", "-probesize", "5000000",
+                 *_ag_argumanlari(tur), adresler[0]]
+        kimlik = object()
+        with _aktif_kilit:
+            if _kapaniyor:
+                raise KaynakHatasi("Sunucu kapanıyor.")
+            surec = subprocess.Popen(komut, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.DEVNULL, creationflags=_GIZLI_PENCERE, env=ortam)
+            _aktif[kimlik] = surec
+        try:
+            cikti, _ = surec.communicate(timeout=PROBE_ZAMAN_ASIMI)
+        except subprocess.TimeoutExpired as e:
+            raise KaynakHatasi("Kaynak zamanında yanıt vermedi.") from e
+        finally:
+            akis_bitir(kimlik, surec)
+    if surec.returncode != 0:
+        raise KaynakHatasi("ffprobe kaynağı okuyamadı. Biçimi ve kaynağın açık erişimini kontrol edin.")
+    veri = json.loads(cikti or b"{}")
     sonuc = {"akislar": veri.get("streams", []), "bicim": veri.get("format", {})}
-    _probe_onbellek.koy(url, sonuc)
+    _probe_onbellek.koy(anahtar, sonuc)
     return sonuc
 
 
@@ -278,7 +270,7 @@ def _video_sec(akislar):
     uygun = [a for a in videolar if (a.get("height") or 0) <= h] or videolar
     # H.264'ü tercih et (kopyalanabilir), sonra en yüksek çözünürlük
     uygun.sort(key=lambda a: (a.get("codec_name") == "h264", a.get("height") or 0,
-                              int(a.get("bit_rate") or 0)), reverse=True)
+                              int(a["bit_rate"]) if str(a.get("bit_rate")).isdigit() else 0), reverse=True)
     return uygun[0]
 
 
@@ -294,7 +286,7 @@ def _video_kopyalanabilir(v):
     return (v.get("codec_name") == "h264"
             and v.get("pix_fmt") in (None, "yuv420p", "yuvj420p")
             and (v.get("profile") or "").lower() in ("", "baseline", "constrained baseline", "main", "high")
-            and (v.get("height") or 0) <= max(maks_yukseklik(), 1080))
+            and 0 < (v.get("height") or 0) <= maks_yukseklik())
 
 
 def _ses_kopyalanabilir(a):
@@ -302,12 +294,13 @@ def _ses_kopyalanabilir(a):
 
 
 # ---------------------------------------------------------------- karar: ne yapılacak?
-def plan_cikar(girdiler):
+def plan_cikar(girdiler, tur=None, *, yenile=False):
     """girdiler: [(url, basliklar)] -> seçilen akışlar ve yapılacak işlem.
     Oynatma (ffmpeg_komutu) ve panel testi (kaynak_incele) bunu ortak kullanır."""
     secimler = []
     for i, (url, basliklar) in enumerate(girdiler):
-        secimler.append((i, akislari_incele(url, basliklar)))
+        bicim = tur if len(girdiler) == 1 else None
+        secimler.append((i, akislari_incele(url, basliklar, bicim, yenile=yenile)))
     video = ses = None
     for i, bilgi in secimler:
         if video is None and (v := _video_sec(bilgi["akislar"])):
@@ -338,95 +331,112 @@ def _ses_metni(a):
     return f"{a.get('codec_name')} {a.get('channels')} kanal"
 
 
-# ---------------------------------------------------------------- panel testi
-def kaynak_incele(adres, zorla=""):
-    """Bağlantıyı inceler ve panelde gösterilecek raporu döndürür. Ağ kullanır, yavaş olabilir."""
-    baslangic = time.time()
-    zorla = (zorla or "").strip().lower()
+# ---------------------------------------------------------------- ortak karar: test + oynatma
+_TUR_ADI = {"mp4": "MP4 dosyası", "ts": "MPEG-TS dosyası", "mkv": "Matroska/WebM dosyası",
+            "avi": "AVI dosyası", "flv": "FLV dosyası", "hls": "HLS akışı", "dash": "DASH akışı",
+            "bilinmiyor": "FFprobe ile tanınan medya"}
+BEKLENEN_HATALAR = (KaynakHatasi, guvenlik.GuvenlikHatasi, urllib.error.URLError,
+                   OSError, http.client.HTTPException, ValueError)
+
+
+def _hazir_anahtar(adres, zorla):
+    return adres, zorla, maks_yukseklik(), guvenlik.AYAR["hls_vod_sarma"], guvenlik.AYAR["playwright"]
+
+
+def hazir_kaynak(adres, zorla="", *, yenile=False):
+    anahtar = _hazir_anahtar(adres, zorla)
+    if not yenile and (hazir := _hazir_onbellek.al(anahtar)):
+        return hazir
+    if yenile:
+        _hazir_onbellek.sil(anahtar)
+    tur, son = koklama(adres)
+    sayfa = tur == "html" or zorla == "sayfa"
+    plan = None
+    if not sayfa and tur == "bilinmiyor":
+        try:
+            plan = plan_cikar([(son, BASLIKLAR)], yenile=yenile)
+        except KaynakHatasi:
+            sayfa = True
+    if sayfa:
+        girdiler, aciklama = sayfa_coz(son)
+        tur_adi = f"Web sayfası ({aciklama})"
+        tur = koklama(*girdiler[0], yerel=False)[0] if len(girdiler) == 1 else "bilinmiyor"
+    else:
+        girdiler = [(son, BASLIKLAR)]
+        tur_adi = _TUR_ADI[tur]
+
+    hls, zaman_turu = None, None
+    if tur == "hls":
+        hls = medya_ag.hls_sonlu(*girdiler[0], maks_yukseklik())
+        zaman_turu = "vod" if hls else "canli"
+        tur_adi += " · sonlu (VOD)" if hls else " · canlı veya açık uçlu"
+    if plan is None:
+        plan = plan_cikar(girdiler, tur, yenile=yenile)
+    ses = plan["ses"][1] if plan["ses"] else None
+    # NSPlayer'da denenmiş çok kanallı AAC doğrudan dosya yolunda korunur.
+    dogrudan = (not sayfa and tur in TV_KAPSAYICILARI and zorla != "akis"
+                and plan["video_kopya"] and (ses is None or ses.get("codec_name") == "aac"))
+    vod_adresi = None
+    if hls and not zorla and guvenlik.AYAR["hls_vod_sarma"] and hls[1]:
+        hedef = hls[0]
+        vod_plan = plan if hedef == girdiler[0][0] else plan_cikar([(hedef, girdiler[0][1])], "hls", yenile=yenile)
+        if vod_plan["video_kopya"] and vod_plan["ses_kopya"]:
+            vod_adresi = hedef
+    if not dogrudan and not shutil.which("ffmpeg"):
+        raise KaynakHatasi("ffmpeg bulunamadı (FFmpeg kurulu mu?)")
+    sonuc = {"plan": plan, "girdiler": girdiler, "tur": tur_adi, "tur_kodu": tur,
+             "zaman_turu": zaman_turu, "vod_adresi": vod_adresi, "dogrudan": dogrudan,
+             "mod": "sayfa" if sayfa else "dogrudan" if dogrudan else "akis"}
+    _hazir_onbellek.koy(anahtar, sonuc)
+    return sonuc
+
+
+def hazir_onbellekten(adres, zorla=""):
+    return _hazir_onbellek.al(_hazir_anahtar(adres, zorla))
+
+
+def kaynak_incele(adres, zorla="", *, yenile=False):
+    baslangic = time.monotonic()
     rapor = {"adres": adres, "zorla": zorla}
     try:
-        if zorla == "sayfa":
-            tur, son = "html", adres
-        else:
-            tur, son = koklama(adres)
-        rapor["tur_kodu"] = tur
-
-        if tur == "html":
-            girdiler, aciklama = sayfa_coz(adres)
-            rapor["tur"] = f"Web sayfası ({aciklama})"
-            onerilen = "sayfa"
-        elif tur in ("hls", "dash"):
-            girdiler = [(son, {"User-Agent": VARSAYILAN_UA})]
-            rapor["tur"] = "HLS akışı" if tur == "hls" else "DASH akışı"
-            onerilen = "akis"
-        elif tur == "bilinmiyor":
-            # Son çare: ffprobe tanıyorsa medya, tanımıyorsa sayfa olarak dene
-            try:
-                akislari_incele(son, {"User-Agent": VARSAYILAN_UA})
-                girdiler = [(son, {"User-Agent": VARSAYILAN_UA})]
-                rapor["tur"] = "Tanınmayan medya (ffprobe ile okunabildi)"
-                onerilen = "akis"
-            except KaynakHatasi:
-                girdiler, aciklama = sayfa_coz(adres)
-                rapor["tur"] = f"Web sayfası ({aciklama})"
-                onerilen = "sayfa"
-        else:
-            girdiler = [(son, {"User-Agent": VARSAYILAN_UA})]
-            rapor["tur"] = {"mp4": "MP4 dosyası", "ts": "MPEG-TS dosyası", "mkv": "Matroska/WebM dosyası",
-                            "avi": "AVI dosyası", "flv": "FLV dosyası"}[tur]
-            onerilen = None  # kodeklere göre aşağıda
-
-        plan = plan_cikar(girdiler)
+        hazir = hazir_kaynak(adres, zorla, yenile=yenile)
+        plan = hazir["plan"]
         v, a = plan["video"][1], plan["ses"][1] if plan["ses"] else None
-        # Doğrudan oynatmada AAC yeterli: 5.1 AAC'li MP4 TV'de doğrudan oynadı (sarma çalıştı);
-        # kanal sayısı yüzünden sarmayı kaybetmemek için yalnızca uyarı verilir.
-        ses_dogrudan = a is None or a.get("codec_name") == "aac"
-        if onerilen is None:
-            onerilen = "dogrudan" if (tur in TV_KAPSAYICILARI and plan["video_kopya"] and ses_dogrudan) else "akis"
-
-        rapor.update({
-            "durum": "tamam", "onerilen_mod": onerilen,
-            "video": _video_metni(v), "ses": _ses_metni(a),
-            "cozunurluk": f"{v.get('width')}x{v.get('height')}" if v.get("height") else "",
-            "sure_sn": plan["sure_sn"],
-        })
-        if onerilen == "dogrudan":
-            rapor["islem"] = "Doğrudan oynar, dönüşüm yok, ileri/geri sarma var."
+        dogrudan = hazir["dogrudan"]
+        if dogrudan:
+            islem = "Doğrudan dosya aktarımı. Kaynak ve TV desteklerse ileri/geri sarma kullanılabilir."
         else:
-            parcalar = ["video kopyalanır" if plan["video_kopya"] else "video H.264'e dönüştürülür (CPU kullanır)",
-                        "ses kopyalanır" if plan["ses_kopya"] else "ses AAC stereo'ya dönüştürülür"]
-            rapor["islem"] = "ffmpeg: " + ", ".join(parcalar) + ". İleri/geri sarma yok."
-        rapor["donusum"] = False if onerilen == "dogrudan" else not (plan["video_kopya"] and plan["ses_kopya"])
-        rapor["oynatilabilir"] = True
-        notlar = []
-        if zorla and zorla != onerilen:
-            notlar.append(f"Tür elle '{zorla}' seçilmiş; tespit edilen '{onerilen}'.")
-        if onerilen == "dogrudan" and a and (a.get("channels") or 2) > 2:
-            notlar.append(f"Ses {a.get('channels')} kanal: TV sesi vermezse türü 'Akış' seçin (stereoya çevrilir, sarma gider).")
+            video = "video kopyalanır" if plan["video_kopya"] else "video H.264'e dönüştürülür"
+            ses = "ses yok" if a is None else "ses kopyalanır" if plan["ses_kopya"] else "ses AAC stereo'ya dönüştürülür"
+            islem = f"FFmpeg ile MPEG-TS. {video.capitalize()}, {ses}. MPEG-TS akışında sarma yok."
+        notlar = ["Sonuç sunucu analizine dayanır. TV'deki oynatma ve sarma cihaz desteğine bağlıdır."]
+        if hazir["vod_adresi"]:
+            notlar.append("Filmler bölümünde istemci HLS VOD desteklerse segmentlerle ileri/geri sarma kullanılabilir.")
+        if zorla == "dogrudan" and not dogrudan:
+            notlar.append("Doğrudan dosya seçildi. Kaynak FFmpeg akışı gerektiriyor.")
+        if dogrudan and a and (a.get("channels") or 2) > 2:
+            notlar.append(f"Ses {a['channels']} kanal. TV sesi vermezse Akış türünü seçip stereoya dönüştürebilirsiniz.")
         if (v.get("height") or 0) > maks_yukseklik():
-            notlar.append(f"{maks_yukseklik()}p üstü; dönüşümde küçültülür.")
-        rapor["notlar"] = notlar
-    except (KaynakHatasi, guvenlik.GuvenlikHatasi, urllib.error.URLError, OSError, ValueError) as e:
-        rapor.update({"durum": "hata", "oynatilabilir": False,
-                      "hata": e.args[0] if isinstance(e, KaynakHatasi) else anlasilir_hata(e)})
-    rapor["sure"] = round(time.time() - baslangic, 1)
+            notlar.append(f"Video {maks_yukseklik()}p sınırına göre küçültülür.")
+        rapor.update({"durum": "tamam", "onerilen_mod": hazir["mod"], "vod": bool(hazir["vod_adresi"]),
+                      "tur": hazir["tur"], "tur_kodu": hazir["tur_kodu"],
+                      "video": _video_metni(v), "ses": _ses_metni(a), "sure_sn": plan["sure_sn"],
+                      "cozunurluk": f"{v.get('width')}x{v.get('height')}", "islem": islem, "notlar": notlar,
+                      "donusum": not dogrudan and not (plan["video_kopya"] and plan["ses_kopya"])})
+    except BEKLENEN_HATALAR as e:
+        rapor.update({"durum": "hata", "hata": anlasilir_hata(e)})
+    rapor["sure"] = round(time.monotonic() - baslangic, 1)
     return rapor
 
 
 # ---------------------------------------------------------------- ffmpeg komutu
-def ffmpeg_komutu(girdiler):
-    """girdiler: [(url, basliklar)]  ->  (komut listesi, özet metni)"""
+def ffmpeg_komutu(adresler, plan, tur=None):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise KaynakHatasi("ffmpeg bulunamadı (FFmpeg kurulu mu?)")
-    plan = plan_cikar(girdiler)
-
     komut = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-    for url, basliklar in girdiler:
-        komut += _ag_argumanlari(url) + _baslik_argumanlari(basliklar)
-        if url.lower().startswith("http"):
-            komut += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-        komut += ["-i", url]
+    for url in adresler:
+        komut += [*_ag_argumanlari(tur if len(adresler) == 1 else None), "-reconnect", "1", "-reconnect_delay_max", "2", "-i", url]
 
     vi, v = plan["video"]
     komut += ["-map", f"{vi}:{v['index']}"]
@@ -459,32 +469,58 @@ def ffmpeg_komutu(girdiler):
 # ---------------------------------------------------------------- süreç yönetimi
 _aktif = {}
 _aktif_kilit = threading.Lock()
+_kapaniyor = False
+_STDERR_SINIRI = 8192
 
 
-def akis_baslat(anahtar, girdiler):
-    """ffmpeg'i başlatır. Aynı yayın için önceki süreç varsa kapatır
-    (NSPlayer aynı isteği art arda birkaç kez gönderiyor)."""
-    komut, ozet = ffmpeg_komutu(girdiler)
+def _oldur(surec):
+    if surec.poll() is None:
+        try:
+            surec.kill()
+        except ProcessLookupError:
+            pass
+
+
+def _stderr_topla(surec):
+    son = bytearray()
+    with surec.stderr:
+        while veri := surec.stderr.read(4096):
+            son.extend(veri)
+            del son[:-_STDERR_SINIRI]
+    if son:
+        hata = guvenlik.maskele(son.decode("utf-8", "replace").strip())
+        _kayit("    !!! ffmpeg: " + " | ".join(hata.splitlines()[-5:])[-600:] + "\n")
+
+
+def akis_baslat(anahtar, komut, ortam):
+    """Aynı istemci ve yayın için öldürme, başlatma ve kayıt tek adımda gerçekleşir."""
     with _aktif_kilit:
-        eski = _aktif.pop(anahtar, None)
-    if eski and eski.poll() is None:
-        eski.kill()
-    surec = subprocess.Popen(komut, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             stdin=subprocess.DEVNULL, bufsize=0, creationflags=_GIZLI_PENCERE)
-    with _aktif_kilit:
+        if _kapaniyor:
+            raise KaynakHatasi("Sunucu kapanıyor.")
+        if eski := _aktif.get(anahtar):
+            _oldur(eski)
+            eski.wait(timeout=5)
+        surec = subprocess.Popen(komut, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 stdin=subprocess.DEVNULL, bufsize=0, creationflags=_GIZLI_PENCERE,
+                                 env=ortam)
         _aktif[anahtar] = surec
+    threading.Thread(target=_stderr_topla, args=(surec,), daemon=True).start()
+    return surec
 
-    def _stderr_topla():
-        satirlar = surec.stderr.read().decode("utf-8", "ignore").strip().splitlines()
-        if satirlar:
-            _kayit("    !!! ffmpeg: " + guvenlik.maskele(" | ".join(satirlar[-5:]))[:600] + "\n")
-    threading.Thread(target=_stderr_topla, daemon=True).start()
-    return surec, ozet
+
+@contextmanager
+def akis_oturumu(anahtar, hazir):
+    with medya_ag.ffmpeg_ag(hazir["girdiler"]) as (adresler, ortam):
+        komut, ozet = ffmpeg_komutu(adresler, hazir["plan"], hazir["tur_kodu"])
+        surec = akis_baslat(anahtar, komut, ortam)
+        try:
+            yield surec, ozet
+        finally:
+            akis_bitir(anahtar, surec)
 
 
 def ilk_veriyi_bekle(surec):
-    """İlk veriyi okur; ILK_VERI_ZAMAN_ASIMI içinde gelmezse süreci kapatır (b'' döner)."""
-    zamanlayici = threading.Timer(ILK_VERI_ZAMAN_ASIMI, lambda: surec.poll() is None and surec.kill())
+    zamanlayici = threading.Timer(ILK_VERI_ZAMAN_ASIMI, _oldur, args=(surec,))
     zamanlayici.daemon = True
     zamanlayici.start()
     try:
@@ -494,35 +530,32 @@ def ilk_veriyi_bekle(surec):
 
 
 def akis_bitir(anahtar, surec):
-    if surec.poll() is None:
-        surec.kill()
+    _oldur(surec)
     try:
         surec.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    with _aktif_kilit:
-        if _aktif.get(anahtar) is surec:
-            _aktif.pop(anahtar, None)
+    finally:
+        surec.stdout.close()
+        with _aktif_kilit:
+            if _aktif.get(anahtar) is surec:
+                _aktif.pop(anahtar, None)
 
 
 def hepsini_kapat():
-    """Sunucu kapanırken açık ffmpeg süreçlerini bırakmaz."""
+    global _kapaniyor
     with _aktif_kilit:
+        _kapaniyor = True
         surecler = list(_aktif.values())
         _aktif.clear()
     for s in surecler:
-        if s.poll() is None:
-            s.kill()
+        _oldur(s)
+    for s in surecler:
+        try:
+            s.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    medya_ag.kapat()
 
 
 def aktif_surec_sayisi():
     with _aktif_kilit:
         return sum(1 for s in _aktif.values() if s.poll() is None)
-
-
-def girdileri_hazirla(f):
-    """Bir link kaydı için ffmpeg girdilerini döndürür."""
-    if f["mod"] == "sayfa":
-        return sayfa_coz(f["url"])[0]
-    guvenlik.hedef_kontrol(f["url"])
-    return [(f["url"], {"User-Agent": VARSAYILAN_UA})]
