@@ -156,6 +156,34 @@ class KararTesti(unittest.TestCase):
                     kaynak.akis_bitir(("tv1", "film"), s)
 
 
+class KeepAliveTesti(unittest.TestCase):
+    def test_connection_close_yansitmayan_http11_govdesi(self):
+        veri = os.urandom(200_000)
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"  # "Connection: close" yanıta yansıtılmaz, bağlantı açık kalır
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(veri)))
+                self.end_headers()
+                self.wfile.write(veri)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), H) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            hedef = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", httpd.server_port))]
+            try:
+                with patch("guvenlik.hedef_kontrol", return_value=hedef):
+                    with guvenlik.guvenli_ac(f"http://keepalive.test:{httpd.server_port}/v.mp4") as cevap:
+                        self.assertFalse(cevap.will_close)
+                        self.assertEqual(cevap.read(), veri)
+            finally:
+                httpd.shutdown()
+
+
 @contextlib.contextmanager
 def calistir(uygulama, handler):
     with uygulama(("127.0.0.1", 0), handler) as httpd:
@@ -354,6 +382,21 @@ class EntegrasyonTesti(unittest.TestCase):
             kod, h, veri = self._istek(yol, baslik={"Range": "bytes=99999999-"})
             self.assertEqual((kod, h["Content-Range"], veri), (416, f"bytes */{len(self.dosya)}", b""))
             ffmpeg.assert_not_called()
+
+    def test_dogrudan_yonlendirme_onbellegi(self):
+        yol = self._oynatma_adresi("/redirect", "mp4")
+        kaynak.hazir_kaynak(self.orijin + "/redirect")
+        self.kaynaklar.enter_context(patch.object(server, "_yonlendirmeler", kaynak._Onbellek(600, 16)))
+        self.istekler.clear()
+        with patch("kaynak.akis_baslat") as ffmpeg:
+            for bas in (0, 1000, 5000):
+                kod, h, veri = self._istek(yol, baslik={"Range": f"bytes={bas}-{bas + 99}"})
+                self.assertEqual((kod, veri), (206, self.dosya[bas:bas + 100]))
+            ffmpeg.assert_not_called()
+        yollar = [y for m, y, *_ in self.istekler if m == "GET"]
+        # İlk istek yönlendirmeyi izler; sonraki sarmalar doğrudan son adrese gider.
+        self.assertEqual(yollar.count("/redirect"), 1, yollar)
+        self.assertEqual(yollar.count("/asset"), 3, yollar)
 
     def test_yerel_range_ve_head(self):
         server.FILM_KLASORU.mkdir()
