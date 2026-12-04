@@ -150,7 +150,46 @@ class _Onbellek:
 
 
 _hazir_onbellek = _Onbellek(COZUM_ONBELLEK_SN)
-_ts_onbellek = _Onbellek(6 * 3600, 32)   # HLS medya listesi -> TS parça listesi (boyutlarıyla)
+_ts_onbellek = _Onbellek(6 * 3600, 32)   # HLS medya listesi -> TS parça listesi (boyut ve süreleriyle)
+
+# ---------------------------------------------------------------- başlangıç konumu
+# TV'nin TS oynatıcısı (NSPlayer) bayt konumuyla sarmıyor. Panelden seçilen başlangıç, bir
+# sonraki oynatmada uygulanır: birleşik HLS'te ilgili parçadan, FFmpeg akışında -ss ile.
+# Bellekte tutulur; sunucu yeniden başlayınca sıfırlanır.
+_baslangiclar = {}
+_baslangic_kilit = threading.Lock()
+
+
+def sure_coz(metin):
+    """'15' (dakika), '15:30' (dk:sn) veya '1:05:00' (sa:dk:sn) -> saniye. Geçersizse ValueError."""
+    metin = (metin or "").strip()
+    if not metin:
+        return 0
+    parcalar = metin.split(":")
+    if len(parcalar) > 3 or not all(p.strip().isdigit() for p in parcalar):
+        raise ValueError("Başlangıç 15, 15:30 veya 1:05:00 biçiminde olmalı.")
+    sayilar = [int(p) for p in parcalar]
+    if len(sayilar) == 1:
+        return sayilar[0] * 60
+    if any(x >= 60 for x in sayilar[1:]):
+        raise ValueError("Dakika ve saniye 60'tan küçük olmalı.")
+    saniye = 0
+    for x in sayilar:
+        saniye = saniye * 60 + x
+    return saniye
+
+
+def baslangic_al(adres):
+    with _baslangic_kilit:
+        return _baslangiclar.get(adres, 0)
+
+
+def baslangic_ayarla(adres, saniye):
+    with _baslangic_kilit:
+        if saniye > 0:
+            _baslangiclar[adres] = saniye
+        else:
+            _baslangiclar.pop(adres, None)
 _probe_onbellek = _Onbellek(PROBE_ONBELLEK_SN)
 BASLIKLAR = {"User-Agent": VARSAYILAN_UA}
 _BILINEN_MEDYA = {"mp4", "ts", "mkv", "avi", "flv", "hls", "dash"}
@@ -458,13 +497,15 @@ def kaynak_incele(adres, zorla="", *, yenile=False):
 
 
 # ---------------------------------------------------------------- ffmpeg komutu
-def ffmpeg_komutu(adresler, plan, tur=None):
+def ffmpeg_komutu(adresler, plan, tur=None, baslangic=0):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise KaynakHatasi("ffmpeg bulunamadı (FFmpeg kurulu mu?)")
     komut = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    atla = ["-ss", f"{baslangic:.3f}"] if baslangic > 0 else []  # girdi tarafında atla: hızlı, kopyada da çalışır
     for url in adresler:
-        komut += [*_ag_argumanlari(tur if len(adresler) == 1 else None), "-reconnect", "1", "-reconnect_delay_max", "2", "-i", url]
+        komut += [*_ag_argumanlari(tur if len(adresler) == 1 else None), "-reconnect", "1", "-reconnect_delay_max", "2",
+                  *atla, "-i", url]
 
     vi, v = plan["video"]
     komut += ["-map", f"{vi}:{v['index']}"]
@@ -537,9 +578,9 @@ def akis_baslat(anahtar, komut, ortam):
 
 
 @contextmanager
-def akis_oturumu(anahtar, hazir):
+def akis_oturumu(anahtar, hazir, baslangic=0):
     with medya_ag.ffmpeg_ag(hazir["girdiler"]) as (adresler, ortam):
-        komut, ozet = ffmpeg_komutu(adresler, hazir["plan"], hazir["tur_kodu"])
+        komut, ozet = ffmpeg_komutu(adresler, hazir["plan"], hazir["tur_kodu"], baslangic)
         surec = akis_baslat(anahtar, komut, ortam)
         try:
             yield surec, ozet

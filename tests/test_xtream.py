@@ -16,7 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 import guvenlik
 import kaynak
@@ -348,6 +348,7 @@ class EntegrasyonTesti(unittest.TestCase):
         self.kaynaklar.enter_context(patch.dict(guvenlik.AYAR, hls_vod_sarma=False, playwright=False, maks_yukseklik=1080))
         self.kaynaklar.enter_context(patch.object(kaynak, "_hazir_onbellek", kaynak._Onbellek(120)))
         self.kaynaklar.enter_context(patch.object(kaynak, "_ts_onbellek", kaynak._Onbellek(120)))
+        self.kaynaklar.enter_context(patch.object(kaynak, "_baslangiclar", {}))
         self.calisma = Path(self.kaynaklar.enter_context(tempfile.TemporaryDirectory()))
         self.link = self.calisma / "linkler.txt"
         self.kaynaklar.enter_context(patch.object(server, "LINK_DOSYASI", self.link))
@@ -521,6 +522,65 @@ class EntegrasyonTesti(unittest.TestCase):
                 rapor = kaynak.kaynak_incele(self.orijin + kaynak_yolu)
                 self.assertTrue(rapor["ts_birlesik"], rapor)
                 self.assertIn("ileri/geri sarma kullanılabilir", rapor["islem"])
+
+    def test_baslangic_birlesik_hls_ve_ffmpeg(self):
+        # Birleşik HLS: 2. saniyeyi içeren parçadan başlar, boyut buna göre küçülür
+        satirlar = (self.dizin / "vod.m3u8").read_text().splitlines()
+        sureler = [float(x.split(":")[1].split(",")[0]) for x in satirlar if x.startswith("#EXTINF:")]
+        dosyalar = [x for x in satirlar if x and not x.startswith("#")]
+        gecen, ilk = 0.0, 0
+        while gecen + sureler[ilk] <= 2:
+            gecen += sureler[ilk]
+            ilk += 1
+        self.assertGreater(ilk, 0)
+        beklenen = b"".join((self.dizin / d).read_bytes() for d in dosyalar[ilk:])
+        yol = self._oynatma_adresi("/manifest", "ts")
+        kaynak.baslangic_ayarla(self.orijin + "/manifest", 2)
+        with patch("kaynak.akis_baslat") as ffmpeg:
+            kod, h, veri = self._istek(yol)
+            self.assertEqual((kod, int(h["Content-Length"]), veri), (200, len(beklenen), beklenen))
+            self.assertEqual(int(self._istek(yol, "HEAD")[1]["Content-Length"]), len(beklenen))
+            ffmpeg.assert_not_called()
+        # FFmpeg akışı (DASH): -ss ile girdi tarafında atlanır
+        yol = self._oynatma_adresi("/mpd", "ts")
+        kaynak.baslangic_ayarla(self.orijin + "/mpd", 2)
+        kod, h, veri = self._istek(yol)
+        self.assertEqual(kod, 200)
+        cikti = self.calisma / "baslangicli.ts"
+        cikti.write_bytes(veri)
+        sure = float(subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                     str(cikti)], capture_output=True, text=True, check=True).stdout)
+        self.assertLess(sure, 3.2)  # 4 sn'lik kaynağın 2. saniyesinden (anahtar kareye göre) başlar
+        kaynak.baslangic_ayarla(self.orijin + "/mpd", 0)
+        self.assertEqual(kaynak.baslangic_al(self.orijin + "/mpd"), 0)
+
+    def test_panel_baslangic_formu(self):
+        auth = base64.b64encode(f"{server.KULLANICI}:{server.SIFRE}".encode()).decode()
+        baslik = {"Authorization": "Basic " + auth, "Origin": f"http://127.0.0.1:{self.tv.server_port}"}
+        adres = self.orijin + "/manifest"
+        self.link.write_text(f"Kayıt | {adres}\n", encoding="utf-8")
+        satir = panel.linkleri_listele()[0]
+        panel.test_baslat(adres, "")
+        son = time.monotonic() + 15
+        while (panel._rapor(satir) or {}).get("durum") == "calisiyor" and time.monotonic() < son:
+            time.sleep(.05)
+        satir = panel.linkleri_listele()[0]
+        self.assertIn('name="baslangic"', panel._baslangic_html(satir))
+
+        def gonder(deger, jeton=None):
+            form = {"h": satir["ozet"], "baslangic": deger, "jeton": jeton or guvenlik.csrf_jetonu()}
+            kod, h, _ = self._istek("/ekle/baslangic", "POST", baslik, urlencode(form))
+            return kod, unquote(h.get("Location", ""))
+
+        self.assertEqual(gonder("0:02", jeton="yanlis")[0], 403)
+        self.assertIn("hata=", gonder("abc")[1])
+        self.assertIn("süresinden", gonder("15")[1])  # 4 sn'lik kayıtta 15 dk
+        self.assertEqual(kaynak.baslangic_al(adres), 0)
+        self.assertIn("0:02", gonder("0:02")[1])
+        self.assertEqual(kaynak.baslangic_al(adres), 2)
+        self.assertIn("TV'de 0:02", panel._baslangic_html(satir))
+        self.assertIn("sıfırlandı", gonder("0")[1])
+        self.assertEqual(kaynak.baslangic_al(adres), 0)
 
     def test_hls_ts_birlestirme_uygun_degilse_ffmpeg(self):
         # Kesintili liste uç uca eklenemez; Canlı bölümü de her zaman FFmpeg akışını kullanır

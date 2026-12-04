@@ -112,6 +112,20 @@ H.264/AAC kopyalanabiliyorsa, parçalar uç uca eklenip **boyutu belli tek bir T
 - Sarma bayt konumuna göre olduğu için hedef zaman yaklaşıktır.
 - Uygun olmayan listeler (fMP4 parçalar / `#EXT-X-MAP`, `#EXT-X-DISCONTINUITY`, şifreli, canlı) FFmpeg MPEG-TS akışını kullanır; Canlı bölümü her zaman FFmpeg akışıdır.
 
+**TV'de sonuç:** Toplam süre ve ilerleme çubuğu doğru görünür, ancak NSPlayer TS dosyalarında sarma tuşuyla
+sunucudan yeni konum istemiyor; yalnızca önbelleğinde ~20 sn ileri atlıyor. Gerçek sarma için başlangıç
+konumunu panelden seçin.
+
+### Panelden başlangıç seçme ("Buradan başlat")
+TV'nin sarmadığı akışlarda (birleşik HLS, FFmpeg ile akan DASH/HLS/dönüştürülen dosyalar) panelde her linkin
+altında bir başlangıç alanı bulunur. `15` (dakika), `15:30` (dk:sn) veya `1:05:00` (sa:dk:sn) yazıp
+**Buradan başlat**'a basın; TV'de bir sonraki açılış o konumdan başlar.
+
+- Birleşik HLS: başlangıcı içeren parçadan itibaren yeni bir TS dosyası sunulur (FFmpeg yok, parça hassasiyetinde).
+- FFmpeg akışı: girdi tarafında `-ss` ile atlanır (kopyada en yakın önceki anahtar kareden).
+- Doğrudan MP4'te alan gösterilmez; TV kendisi sarar.
+- Ayar bellekte tutulur; **Sıfırla** ile ya da sunucu yeniden başlayınca kalkar.
+
 ## Güvenlik ve kaynak sınırları
 
 - Sunucu yalnızca `izinli_istemci_aglari` içindeki cihazlara hizmet verir. Panel Basic Auth, form jetonu ve varsa Origin/Referer denetimi kullanır.
@@ -130,7 +144,7 @@ H.264/AAC kopyalanabiliyorsa, parçalar uç uca eklenip **boyutu belli tek bir T
 - `/player_api.php`: giriş, VOD ve canlı kategoriler/listeler
 - `/movie/<k>/<s>/<id>.<uzantı>`, `/live/<k>/<s>/<id>.<uzantı>`: oynatma
 - `/get.php`: M3U listesi
-- `/ekle`, `/ekle/duzenle`, `/ekle/test`, `/ekle/sil`, `/ekle/durum`: link paneli (`/` buraya yönlenir)
+- `/ekle`, `/ekle/duzenle`, `/ekle/test`, `/ekle/sil`, `/ekle/durum`, `/ekle/baslangic`: link paneli (`/` buraya yönlenir)
 - `/test-akis.ts`: TS uyumluluk testi (uzunluksuz akış)
 
 ## Sorun giderme
